@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use lofty::prelude::*;
 use lofty::read_from_path;
+use serde::Deserialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,7 +15,7 @@ use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
 
-use crate::models::{AppError, LocalLibraryPayload, TrackItem, TrackSource};
+use crate::models::{AppError, LocalLibraryPayload, TrackItem, TrackSource, UploadedTrackRecord};
 use crate::spotify::palette_for_seed;
 
 const MAX_SCAN_DEPTH: usize = 6;
@@ -22,6 +23,14 @@ const MAX_LOCAL_TRACKS: usize = 500;
 const MAX_EMBEDDED_ART_BYTES: usize = 768 * 1024;
 const MAX_CUSTOM_ART_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_CHUNK_CAP: usize = 2 * 1024 * 1024;
+const LIBRARY_FILE_NAME: &str = "library.json";
+const COVERS_DIR_NAME: &str = "covers";
+const MAX_SAFE_STEM_CHARS: usize = 80;
+
+#[derive(Deserialize)]
+struct ManifestWrapper {
+    tracks: Vec<UploadedTrackRecord>,
+}
 
 #[derive(Clone)]
 pub struct LocalMediaServer {
@@ -78,7 +87,7 @@ impl LocalMediaServer {
 
             for path in discovered_paths {
                 let id = format!("local-{}", Uuid::new_v4().simple());
-                let stream_url = format!("http://127.0.0.1:{port}/track/{id}?token={secret}");
+                let stream_url = stream_url_for(port, &secret, &id);
                 let item = build_local_track(&id, &path, stream_url);
                 mappings.push((id, path));
                 tracks.push(item);
@@ -127,7 +136,7 @@ impl LocalMediaServer {
         }
 
         let id = format!("local-{}", Uuid::new_v4().simple());
-        let stream_url = format!("http://127.0.0.1:{}/track/{id}?token={}", self.port, self.secret);
+        let stream_url = stream_url_for(self.port, &self.secret, &id);
         let custom_img_data = match image_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => Some(read_image_data_url(Path::new(p))?),
             None => None,
@@ -155,34 +164,701 @@ impl LocalMediaServer {
         guard.insert(id, path);
         Ok(item)
     }
-}
 
-pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
+    pub async fn register_uploaded_song_in_dir(
+        &self,
+        music_dir: &Path,
+        audio_path: &str,
+        image_path: Option<&str>,
+        custom_title: Option<&str>,
+        custom_artist: Option<&str>,
+        discord_image_url: Option<&str>,
+    ) -> Result<TrackItem, AppError> {
+        let src_audio = PathBuf::from(audio_path);
+        validate_audio_file(&src_audio)?;
+
+        let cover_payload = match image_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(read_validated_cover(Path::new(p))?),
+            None => None,
+        };
+
+        let music_dir_owned = music_dir.to_path_buf();
+        let title_owned = custom_title.map(str::to_string);
+        let artist_owned = custom_artist.map(str::to_string);
+        let discord_url_owned = normalize_optional_str(discord_image_url);
+        let port = self.port;
+        let secret = self.secret.clone();
+
+        let (track, id, dest_audio_path) = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&music_dir_owned)?;
+            let (mut records, _) = load_and_clean_records(&music_dir_owned)?;
+            let (dest_file_name, dest_audio_path, should_copy) =
+                resolve_dest_audio_in_dir(&music_dir_owned, &src_audio, &records)?;
+
+            if should_copy {
+                fs::copy(&src_audio, &dest_audio_path)?;
+            }
+
+            let existing_idx = records
+                .iter()
+                .position(|r| r.file_name.eq_ignore_ascii_case(&dest_file_name));
+            let previous_record = existing_idx.map(|idx| records.remove(idx));
+
+            let id = previous_record
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| format!("local-{}", Uuid::new_v4().simple()));
+
+            let prev_cover = previous_record
+                .as_ref()
+                .and_then(|r| r.custom_cover_file.as_deref());
+            let (custom_cover_file, custom_cover_data) = if let Some(cover) = cover_payload {
+                let saved_file = replace_cover_file(&music_dir_owned, &id, Some(&cover), prev_cover)?;
+                (saved_file, Some(cover.data_url))
+            } else {
+                let _ = replace_cover_file(&music_dir_owned, &id, None, prev_cover)?;
+                (None, None)
+            };
+
+            let stream_url = stream_url_for(port, &secret, &id);
+            let mut track = build_local_track(&id, &dest_audio_path, stream_url);
+            apply_track_overrides(
+                &mut track,
+                title_owned.as_deref(),
+                artist_owned.as_deref(),
+                custom_cover_data,
+            );
+            track.discord_image_url = discord_url_owned.clone();
+
+            let record = UploadedTrackRecord {
+                id: id.clone(),
+                file_name: dest_file_name,
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                custom_cover_file,
+                discord_image_url: discord_url_owned,
+            };
+            records.insert(0, record);
+            write_library_manifest(&music_dir_owned, &records)?;
+
+            Ok::<_, AppError>((track, id, dest_audio_path))
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("Upload worker failed: {e}")))??;
+
+        let mut guard = self.registry.write().await;
+        guard.insert(id, dest_audio_path);
+        Ok(track)
+    }
+
+    pub async fn load_uploaded_library_from_dir(
+        &self,
+        music_dir: &Path,
+    ) -> Result<LocalLibraryPayload, AppError> {
+        let music_dir_owned = music_dir.to_path_buf();
+        let port = self.port;
+        let secret = self.secret.clone();
+
+        let (tracks, mappings) = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&music_dir_owned)?;
+            let (mut records, mut dirty) = load_and_clean_records(&music_dir_owned)?;
+
+            let mut known_canon = HashSet::new();
+            for rec in &records {
+                if let Ok(path) = safe_child_path(&music_dir_owned, &rec.file_name) {
+                    if let Ok(canon) = fs::canonicalize(&path) {
+                        known_canon.insert(canon);
+                    }
+                }
+            }
+
+            let mut top_level_audio = Vec::new();
+            if let Ok(entries) = fs::read_dir(&music_dir_owned) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_supported_audio(&path) {
+                        top_level_audio.push(path);
+                    }
+                }
+            }
+            top_level_audio.sort();
+
+            for path in top_level_audio {
+                let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_safe_single_segment_filename(file_name) {
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if known_canon.contains(&canon) {
+                    continue;
+                }
+                let id = format!("local-{}", Uuid::new_v4().simple());
+                let parsed = build_local_track(&id, &path, String::new());
+                records.push(UploadedTrackRecord {
+                    id,
+                    file_name: file_name.to_string(),
+                    title: parsed.title,
+                    artist: parsed.artist,
+                    album: parsed.album,
+                    custom_cover_file: None,
+                    discord_image_url: None,
+                });
+                known_canon.insert(canon);
+                dirty = true;
+            }
+
+            if dirty {
+                write_library_manifest(&music_dir_owned, &records)?;
+            }
+
+            let mut tracks = Vec::with_capacity(records.len());
+            let mut mappings = Vec::with_capacity(records.len());
+            for rec in &records {
+                if let Ok(audio_path) = safe_child_path(&music_dir_owned, &rec.file_name) {
+                    let item = build_uploaded_track_item(&music_dir_owned, rec, &audio_path, port, &secret);
+                    mappings.push((rec.id.clone(), audio_path));
+                    tracks.push(item);
+                }
+            }
+
+            Ok::<_, AppError>((tracks, mappings))
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("Library loader worker failed: {e}")))??;
+
+        let mut guard = self.registry.write().await;
+        for (id, path) in mappings {
+            guard.insert(id, path);
+        }
+
+        Ok(LocalLibraryPayload {
+            folder_path: music_dir.to_string_lossy().to_string(),
+            tracks,
+        })
+    }
+
+    pub async fn update_uploaded_song_in_dir(
+        &self,
+        music_dir: &Path,
+        track_id: &str,
+        custom_title: Option<&str>,
+        custom_artist: Option<&str>,
+        image_path: Option<&str>,
+        discord_image_url: Option<&str>,
+    ) -> Result<Option<TrackItem>, AppError> {
+        self.update_uploaded_song_in_dir_with_clear(
+            music_dir,
+            track_id,
+            custom_title,
+            custom_artist,
+            image_path,
+            discord_image_url,
+            false,
+        )
+        .await
+    }
+
+    pub async fn update_uploaded_song_in_dir_with_clear(
+        &self,
+        music_dir: &Path,
+        track_id: &str,
+        custom_title: Option<&str>,
+        custom_artist: Option<&str>,
+        image_path: Option<&str>,
+        discord_image_url: Option<&str>,
+        clear_cover: bool,
+    ) -> Result<Option<TrackItem>, AppError> {
+        if !music_dir.join(LIBRARY_FILE_NAME).is_file() {
+            return Ok(None);
+        }
+
+        let cover_payload = if clear_cover {
+            None
+        } else {
+            match image_path.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => Some(read_validated_cover(Path::new(p))?),
+                None => None,
+            }
+        };
+
+        let music_dir_owned = music_dir.to_path_buf();
+        let target_id = track_id.to_string();
+        let title_owned = normalize_optional_str(custom_title);
+        let artist_owned = normalize_optional_str(custom_artist);
+        let discord_url_patch = discord_image_url.map(|s| s.trim().to_string());
+        let port = self.port;
+        let secret = self.secret.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let (mut records, mut dirty) = load_and_clean_records(&music_dir_owned)?;
+            let Some(pos) = records.iter().position(|r| r.id == target_id) else {
+                if dirty {
+                    write_library_manifest(&music_dir_owned, &records)?;
+                }
+                return Ok::<_, AppError>(None);
+            };
+
+            let audio_path = safe_child_path(&music_dir_owned, &records[pos].file_name)?;
+            if !audio_path.is_file() {
+                records.remove(pos);
+                write_library_manifest(&music_dir_owned, &records)?;
+                return Ok(None);
+            }
+
+            if let Some(title) = title_owned {
+                records[pos].title = title;
+                dirty = true;
+            }
+            if let Some(artist) = artist_owned {
+                records[pos].artist = artist;
+                dirty = true;
+            }
+            if let Some(url_patch) = discord_url_patch {
+                records[pos].discord_image_url = if url_patch.is_empty() {
+                    None
+                } else {
+                    Some(url_patch)
+                };
+                dirty = true;
+            }
+
+            if clear_cover {
+                if records[pos].custom_cover_file.is_some() {
+                    records[pos].custom_cover_file = replace_cover_file(
+                        &music_dir_owned,
+                        &records[pos].id,
+                        None,
+                        records[pos].custom_cover_file.as_deref(),
+                    )?;
+                    dirty = true;
+                }
+            } else if let Some(cover) = cover_payload {
+                records[pos].custom_cover_file = replace_cover_file(
+                    &music_dir_owned,
+                    &records[pos].id,
+                    Some(&cover),
+                    records[pos].custom_cover_file.as_deref(),
+                )?;
+                dirty = true;
+            }
+
+            if dirty {
+                write_library_manifest(&music_dir_owned, &records)?;
+            }
+
+            let track = build_uploaded_track_item(
+                &music_dir_owned,
+                &records[pos],
+                &audio_path,
+                port,
+                &secret,
+            );
+            Ok(Some((track, records[pos].id.clone(), audio_path)))
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("Update worker failed: {e}")))??;
+
+        let Some((track, id, audio_path)) = result else {
+            return Ok(None);
+        };
+
+        let mut guard = self.registry.write().await;
+        guard.insert(id, audio_path);
+        Ok(Some(track))
     }
 }
 
-pub fn read_image_data_url(path: &Path) -> Result<String, AppError> {
+struct ValidatedCover {
+    bytes: Vec<u8>,
+    ext: &'static str,
+    data_url: String,
+}
+
+fn stream_url_for(port: u16, secret: &str, id: &str) -> String {
+    format!("http://127.0.0.1:{port}/track/{id}?token={secret}")
+}
+
+fn normalize_optional_str(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn validate_audio_file(path: &Path) -> Result<(), AppError> {
+    if !path.is_file() {
+        return Err(AppError::Message(format!(
+            "Audio file does not exist: {}",
+            path.display()
+        )));
+    }
+    if !is_supported_audio(path) {
+        return Err(AppError::Message("Unsupported audio file format.".into()));
+    }
+    Ok(())
+}
+
+pub fn is_safe_single_segment_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.trim().is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.contains("..")
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
+pub fn safe_child_path(base_dir: &Path, rel_name: &str) -> Result<PathBuf, AppError> {
+    if !is_safe_single_segment_filename(rel_name) {
+        return Err(AppError::Message(format!(
+            "Unsafe relative filename rejected: {rel_name}"
+        )));
+    }
+    let candidate = base_dir.join(rel_name);
+    if candidate.parent() != Some(base_dir) {
+        return Err(AppError::Message(format!(
+            "Unsafe path parent rejected: {rel_name}"
+        )));
+    }
+    if base_dir.exists() && candidate.exists() {
+        let canon_base = fs::canonicalize(base_dir)?;
+        let canon_child = fs::canonicalize(&candidate)?;
+        if !canon_child.starts_with(&canon_base) {
+            return Err(AppError::Message(format!(
+                "Path traversal outside base directory rejected: {rel_name}"
+            )));
+        }
+    }
+    Ok(candidate)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let head = stem.split('.').next().unwrap_or("");
+    matches!(
+        head.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_file_stem(stem: &str) -> String {
+    let mut cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    let shortened: String = trimmed.chars().take(MAX_SAFE_STEM_CHARS).collect();
+    let final_stem = shortened.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    if final_stem.is_empty() || is_windows_reserved_name(final_stem) {
+        "track".to_string()
+    } else {
+        final_stem.to_string()
+    }
+}
+
+fn resolve_dest_audio_in_dir(
+    music_dir: &Path,
+    src_audio: &Path,
+    existing: &[UploadedTrackRecord],
+) -> Result<(String, PathBuf, bool), AppError> {
+    let src_canon = fs::canonicalize(src_audio)?;
+    let dir_canon = fs::canonicalize(music_dir)?;
+
+    if src_canon.parent() == Some(dir_canon.as_path()) {
+        if let Some(raw_name) = src_audio.file_name().and_then(|s| s.to_str()) {
+            if is_safe_single_segment_filename(raw_name) {
+                return Ok((raw_name.to_string(), music_dir.join(raw_name), false));
+            }
+        }
+    }
+
+    let raw_stem = src_audio
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("track");
+    let stem = sanitize_file_stem(raw_stem);
+    let ext = src_audio
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| AppError::Message("Audio file is missing an extension.".into()))?;
+
+    for idx in 0usize.. {
+        let candidate_name = if idx == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{idx}.{ext}")
+        };
+        if !is_safe_single_segment_filename(&candidate_name) {
+            continue;
+        }
+        let candidate_path = music_dir.join(&candidate_name);
+        if candidate_path.exists() {
+            if fs::canonicalize(&candidate_path).ok().as_ref() == Some(&src_canon) {
+                return Ok((candidate_name, candidate_path, false));
+            }
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|r| r.file_name.eq_ignore_ascii_case(&candidate_name))
+        {
+            continue;
+        }
+        return Ok((candidate_name, candidate_path, true));
+    }
+
+    unreachable!("unbounded collision suffix loop always terminates")
+}
+
+fn read_manifest_raw(music_dir: &Path) -> Result<(Vec<UploadedTrackRecord>, bool), AppError> {
+    let manifest_path = music_dir.join(LIBRARY_FILE_NAME);
+    match fs::read_to_string(&manifest_path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            if let Ok(list) = serde_json::from_str::<Vec<UploadedTrackRecord>>(&raw) {
+                return Ok((list, false));
+            }
+            if let Ok(wrapped) = serde_json::from_str::<ManifestWrapper>(&raw) {
+                return Ok((wrapped.tracks, true));
+            }
+            Ok((Vec::new(), true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
+fn load_and_clean_records(music_dir: &Path) -> Result<(Vec<UploadedTrackRecord>, bool), AppError> {
+    let (raw_records, mut dirty) = read_manifest_raw(music_dir)?;
+    let covers_dir = music_dir.join(COVERS_DIR_NAME);
+    let mut cleaned = Vec::with_capacity(raw_records.len());
+    let mut seen_audio_paths = HashSet::new();
+    let mut seen_ids = HashSet::new();
+
+    for mut rec in raw_records {
+        if rec.id.is_empty()
+            || !is_safe_single_segment_filename(&rec.id)
+            || !seen_ids.insert(rec.id.clone())
+        {
+            dirty = true;
+            continue;
+        }
+        let Ok(audio_path) = safe_child_path(music_dir, &rec.file_name) else {
+            dirty = true;
+            continue;
+        };
+        if !audio_path.is_file() || !is_supported_audio(&audio_path) {
+            if let Some(old_cover) = rec.custom_cover_file.as_deref() {
+                remove_cover_file_if_present(music_dir, old_cover);
+            }
+            dirty = true;
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&audio_path) else {
+            dirty = true;
+            continue;
+        };
+        if !seen_audio_paths.insert(canon) {
+            dirty = true;
+            continue;
+        }
+        if let Some(cover_file) = rec.custom_cover_file.as_deref() {
+            let cover_ok = safe_child_path(&covers_dir, cover_file)
+                .ok()
+                .is_some_and(|p| p.is_file() && image_mime_for_path(&p).is_some());
+            if !cover_ok {
+                rec.custom_cover_file = None;
+                dirty = true;
+            }
+        }
+        cleaned.push(rec);
+    }
+
+    Ok((cleaned, dirty))
+}
+
+fn write_library_manifest(
+    music_dir: &Path,
+    records: &[UploadedTrackRecord],
+) -> Result<(), AppError> {
+    fs::create_dir_all(music_dir)?;
+    let manifest_path = music_dir.join(LIBRARY_FILE_NAME);
+    let mut pretty = serde_json::to_string_pretty(records)
+        .map_err(|e| AppError::Message(format!("Failed to serialize library manifest: {e}")))?;
+    pretty.push('\n');
+
+    let temp_file = music_dir.join(format!(".library-{}.tmp", Uuid::new_v4()));
+    fs::write(&temp_file, pretty.as_bytes())?;
+    if fs::rename(&temp_file, &manifest_path).is_err() {
+        let _ = fs::remove_file(&temp_file);
+        fs::write(&manifest_path, pretty.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_validated_cover(path: &Path) -> Result<ValidatedCover, AppError> {
     if !path.is_file() {
         return Err(AppError::Message(format!(
             "Cover image file does not exist: {}",
             path.display()
         )));
     }
-    let mime = image_mime_for_path(path)
-        .ok_or_else(|| AppError::Message("Unsupported image format. Use PNG, JPG, WEBP, or GIF.".into()))?;
+    let (ext, mime) = image_ext_and_mime(path).ok_or_else(|| {
+        AppError::Message("Unsupported image format. Use PNG, JPG, WEBP, or GIF.".into())
+    })?;
     let meta = fs::metadata(path)?;
     if meta.len() > MAX_CUSTOM_ART_BYTES as u64 {
         return Err(AppError::Message("Cover image must be 4 MB or smaller.".into()));
     }
     let bytes = fs::read(path)?;
-    Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)))
+    let data_url = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+    Ok(ValidatedCover {
+        bytes,
+        ext,
+        data_url,
+    })
+}
+
+fn write_cover_file(
+    music_dir: &Path,
+    track_id: &str,
+    cover: &ValidatedCover,
+) -> Result<String, AppError> {
+    let covers_dir = music_dir.join(COVERS_DIR_NAME);
+    fs::create_dir_all(&covers_dir)?;
+    let file_name = format!("{track_id}.{}", cover.ext);
+    let dest = safe_child_path(&covers_dir, &file_name)?;
+    let temp = covers_dir.join(format!(".cover-{}.tmp", Uuid::new_v4()));
+    fs::write(&temp, &cover.bytes)?;
+    if fs::rename(&temp, &dest).is_err() {
+        let _ = fs::remove_file(&temp);
+        fs::write(&dest, &cover.bytes)?;
+    }
+    Ok(file_name)
+}
+
+fn remove_cover_file_if_present(music_dir: &Path, cover_file: &str) {
+    let covers_dir = music_dir.join(COVERS_DIR_NAME);
+    if let Ok(path) = safe_child_path(&covers_dir, cover_file) {
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn replace_cover_file(
+    music_dir: &Path,
+    track_id: &str,
+    new_cover: Option<&ValidatedCover>,
+    old_cover: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    match new_cover {
+        Some(cover) => {
+            let saved_file = write_cover_file(music_dir, track_id, cover)?;
+            if let Some(old) = old_cover.filter(|prev| *prev != saved_file) {
+                remove_cover_file_if_present(music_dir, old);
+            }
+            Ok(Some(saved_file))
+        }
+        None => {
+            if let Some(old) = old_cover {
+                remove_cover_file_if_present(music_dir, old);
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn build_uploaded_track_item(
+    music_dir: &Path,
+    record: &UploadedTrackRecord,
+    audio_path: &Path,
+    port: u16,
+    secret: &str,
+) -> TrackItem {
+    let stream_url = stream_url_for(port, secret, &record.id);
+    let mut track = build_local_track(&record.id, audio_path, stream_url);
+
+    let custom_cover_data = record
+        .custom_cover_file
+        .as_deref()
+        .and_then(|cf| safe_child_path(&music_dir.join(COVERS_DIR_NAME), cf).ok())
+        .and_then(|cover_path| read_image_data_url(&cover_path).ok());
+
+    apply_track_overrides(
+        &mut track,
+        Some(record.title.as_str()),
+        Some(record.artist.as_str()),
+        custom_cover_data,
+    );
+    if !record.album.trim().is_empty() {
+        track.album = record.album.clone();
+    }
+    track.discord_image_url = normalize_optional_str(record.discord_image_url.as_deref());
+    track
+}
+
+pub fn image_ext_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("png", "image/png")),
+        "jpg" | "jpeg" => Some(("jpg", "image/jpeg")),
+        "webp" => Some(("webp", "image/webp")),
+        "gif" => Some(("gif", "image/gif")),
+        _ => None,
+    }
+}
+
+pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    image_ext_and_mime(path).map(|(_, mime)| mime)
+}
+
+pub fn read_image_data_url(path: &Path) -> Result<String, AppError> {
+    Ok(read_validated_cover(path)?.data_url)
 }
 
 pub fn apply_track_overrides(
@@ -443,6 +1119,70 @@ pub fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("rustly-audio-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_wav_bytes(sample_frames: u32) -> Vec<u8> {
+        let data_bytes = sample_frames * 2;
+        let riff_size = 36 + data_bytes;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&16000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        out.resize(44 + data_bytes as usize, 0u8);
+        out
+    }
+
+    async fn fetch_stream_bytes(stream_url: &str) -> (String, Vec<u8>) {
+        let parsed = Url::parse(stream_url).expect("valid local stream url");
+        let port = parsed.port().expect("stream port");
+        let path_and_query = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        let mut conn = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to local media server");
+        let req = format!("GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        conn.write_all(req.as_bytes()).await.expect("send GET");
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).await.expect("read response");
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let headers = String::from_utf8_lossy(&resp[..split]).to_string();
+        let body = resp[split + 4..].to_vec();
+        (headers, body)
+    }
 
     #[test]
     fn parses_http_byte_ranges() {
@@ -489,5 +1229,399 @@ mod tests {
         assert_eq!(track.title, "My Custom Song");
         assert_eq!(track.artist, "Custom Artist");
         assert_eq!(track.image_url.as_deref(), Some("data:image/png;base64,AAAA"));
+    }
+
+    #[test]
+    fn sanitizes_file_stems_and_rejects_traversal_names() {
+        assert_eq!(sanitize_file_stem("My / Cool : Song?"), "My - Cool - Song");
+        assert_eq!(sanitize_file_stem(".."), "track");
+        assert_eq!(sanitize_file_stem("CON"), "track");
+        assert_eq!(sanitize_file_stem("nul.txt"), "track");
+
+        assert!(is_safe_single_segment_filename("song.mp3"));
+        assert!(!is_safe_single_segment_filename(""));
+        assert!(!is_safe_single_segment_filename(".."));
+        assert!(!is_safe_single_segment_filename("../secret.mp3"));
+        assert!(!is_safe_single_segment_filename("..\\secret.mp3"));
+        assert!(!is_safe_single_segment_filename("sub/song.mp3"));
+        assert!(!is_safe_single_segment_filename("sub\\song.mp3"));
+        assert!(!is_safe_single_segment_filename("C:song.mp3"));
+
+        let guard = TempDirGuard::new();
+        assert!(safe_child_path(guard.path(), "ok.mp3").is_ok());
+        assert!(safe_child_path(guard.path(), "../outside.mp3").is_err());
+        assert!(safe_child_path(guard.path(), "..\\outside.mp3").is_err());
+        assert!(safe_child_path(guard.path(), "nested/song.mp3").is_err());
+    }
+
+    #[tokio::test]
+    async fn saves_and_reloads_uploaded_song_across_restart_with_cover_and_streaming() {
+        let guard = TempDirGuard::new();
+        let src_dir = guard.path().join("downloads");
+        let music_dir = guard.path().join("music");
+        fs::create_dir_all(&src_dir).expect("create src dir");
+
+        let audio_bytes = minimal_wav_bytes(8000);
+        let src_audio = src_dir.join("Midnight / Demo?.wav");
+        // Put safe valid filename on disk containing spaces/parentheses; also test collision below.
+        let safe_src_audio = src_dir.join("Midnight Demo.wav");
+        drop(src_audio);
+        fs::write(&safe_src_audio, &audio_bytes).expect("write src wav");
+
+        let cover_bytes = b"\x89PNG\r\n\x1a\nFAKE_COVER_PAYLOAD".to_vec();
+        let src_cover = src_dir.join("art.png");
+        fs::write(&src_cover, &cover_bytes).expect("write src cover");
+
+        let server1 = LocalMediaServer::start().await.expect("start server1");
+        let added = server1
+            .register_uploaded_song_in_dir(
+                &music_dir,
+                safe_src_audio.to_str().unwrap(),
+                Some(src_cover.to_str().unwrap()),
+                Some("Custom Midnight"),
+                Some("Synth Hero"),
+                Some("https://cdn.example.com/midnight.png"),
+            )
+            .await
+            .expect("register uploaded song");
+
+        assert_eq!(added.title, "Custom Midnight");
+        assert_eq!(added.artist, "Synth Hero");
+        assert_eq!(
+            added.discord_image_url.as_deref(),
+            Some("https://cdn.example.com/midnight.png")
+        );
+        assert_eq!(
+            added.image_url.as_deref(),
+            Some(format!("data:image/png;base64,{}", BASE64.encode(&cover_bytes)).as_str())
+        );
+        assert!(added.duration_ms > 0);
+        assert!(music_dir.join("Midnight Demo.wav").is_file());
+        assert!(music_dir.join("covers").join(format!("{}.png", added.id)).is_file());
+
+        // Manifest stores custom_cover_file reference rather than inline base64 strings.
+        let manifest_raw =
+            fs::read_to_string(music_dir.join(LIBRARY_FILE_NAME)).expect("read library.json");
+        assert!(!manifest_raw.contains("data:image/"));
+        assert!(manifest_raw.contains(&format!("{}.png", added.id)));
+
+        // Remove original downloads folder to verify files were truly copied into music_dir.
+        fs::remove_dir_all(&src_dir).expect("remove source dir");
+
+        // Simulate full app restart with a brand new LocalMediaServer instance.
+        let server2 = LocalMediaServer::start().await.expect("start server2");
+        let reloaded = server2
+            .load_uploaded_library_from_dir(&music_dir)
+            .await
+            .expect("reload library on restart");
+
+        assert_eq!(reloaded.folder_path, music_dir.to_string_lossy().as_ref());
+        assert_eq!(reloaded.tracks.len(), 1);
+        let t = &reloaded.tracks[0];
+        assert_eq!(t.id, added.id);
+        assert_eq!(t.title, "Custom Midnight");
+        assert_eq!(t.artist, "Synth Hero");
+        assert_eq!(t.image_url, added.image_url);
+        assert_eq!(t.discord_image_url, added.discord_image_url);
+        assert_eq!(t.duration_ms, added.duration_ms);
+        assert_ne!(t.local_stream_url, added.local_stream_url);
+
+        // Verify the reloaded server registered the track and serves exact audio bytes over HTTP.
+        let stream_url = t.local_stream_url.as_deref().expect("reloaded stream url");
+        let (headers, streamed) = fetch_stream_bytes(stream_url).await;
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(streamed, audio_bytes);
+    }
+
+    #[tokio::test]
+    async fn handles_collision_suffixes_and_canonical_self_upload_skip() {
+        let guard = TempDirGuard::new();
+        let src_dir = guard.path().join("src");
+        let music_dir = guard.path().join("music");
+        fs::create_dir_all(&src_dir).expect("create src");
+
+        let audio1 = minimal_wav_bytes(1000);
+        let audio2 = minimal_wav_bytes(2000);
+        let p1 = src_dir.join("Track.wav");
+        fs::write(&p1, &audio1).expect("write first");
+
+        let server = LocalMediaServer::start().await.expect("start server");
+        let first = server
+            .register_uploaded_song_in_dir(&music_dir, p1.to_str().unwrap(), None, None, None, None)
+            .await
+            .expect("first upload");
+        assert!(music_dir.join("Track.wav").is_file());
+
+        // Overwrite external source with different audio and upload again -> collision suffix -1.
+        fs::write(&p1, &audio2).expect("write second");
+        let second = server
+            .register_uploaded_song_in_dir(&music_dir, p1.to_str().unwrap(), None, None, None, None)
+            .await
+            .expect("second upload");
+        assert!(music_dir.join("Track-1.wav").is_file());
+        assert_ne!(first.id, second.id);
+
+        // Uploading a file already inside music_dir skips copy (canonical match) and stays intact.
+        let in_dir_path = music_dir.join("Track.wav");
+        let re_reg = server
+            .register_uploaded_song_in_dir(
+                &music_dir,
+                in_dir_path.to_str().unwrap(),
+                None,
+                Some("Renamed In Place"),
+                None,
+                None,
+            )
+            .await
+            .expect("self-upload inside music_dir");
+        assert_eq!(re_reg.title, "Renamed In Place");
+        assert_eq!(fs::read(&in_dir_path).unwrap(), audio1);
+        assert!(!music_dir.join("Track-2.wav").exists());
+    }
+
+    #[tokio::test]
+    async fn updates_uploaded_metadata_and_ignores_unknown_scanned_tracks() {
+        let guard = TempDirGuard::new();
+        let src_dir = guard.path().join("src");
+        let music_dir = guard.path().join("music");
+        fs::create_dir_all(&src_dir).expect("create src");
+
+        let wav = src_dir.join("edit-me.wav");
+        let png = src_dir.join("first.png");
+        let jpg = src_dir.join("second.jpg");
+        fs::write(&wav, minimal_wav_bytes(1600)).expect("write wav");
+        fs::write(&png, b"\x89PNG\r\n\x1a\nONE").expect("write png");
+        fs::write(&jpg, b"\xff\xd8\xff\xe0TWO").expect("write jpg");
+
+        let server = LocalMediaServer::start().await.expect("start server");
+        let added = server
+            .register_uploaded_song_in_dir(
+                &music_dir,
+                wav.to_str().unwrap(),
+                Some(png.to_str().unwrap()),
+                Some("Initial Title"),
+                Some("Initial Artist"),
+                Some("https://cdn.example.com/1.png"),
+            )
+            .await
+            .expect("register");
+
+        // Update metadata without passing new cover -> preserves existing PNG cover.
+        let updated_text = server
+            .update_uploaded_song_in_dir(
+                &music_dir,
+                &added.id,
+                Some("Updated Title"),
+                Some("Updated Artist"),
+                None,
+                None,
+            )
+            .await
+            .expect("update text")
+            .expect("track exists in library");
+        assert_eq!(updated_text.title, "Updated Title");
+        assert_eq!(updated_text.artist, "Updated Artist");
+        assert_eq!(updated_text.image_url, added.image_url);
+        assert_eq!(
+            updated_text.discord_image_url.as_deref(),
+            Some("https://cdn.example.com/1.png")
+        );
+
+        // Update cover image to JPG + new Discord URL -> old .png cover removed, .jpg saved.
+        let updated_cover = server
+            .update_uploaded_song_in_dir(
+                &music_dir,
+                &added.id,
+                None,
+                None,
+                Some(jpg.to_str().unwrap()),
+                Some("https://cdn.example.com/2.jpg"),
+            )
+            .await
+            .expect("update cover")
+            .expect("track exists");
+        assert!(!music_dir.join("covers").join(format!("{}.png", added.id)).exists());
+        assert!(music_dir.join("covers").join(format!("{}.jpg", added.id)).is_file());
+        assert!(updated_cover
+            .image_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert_eq!(
+            updated_cover.discord_image_url.as_deref(),
+            Some("https://cdn.example.com/2.jpg")
+        );
+
+        // Clear custom cover and discord URL explicitly, then verify persistence.
+        let cleared = server
+            .update_uploaded_song_in_dir_with_clear(
+                &music_dir,
+                &added.id,
+                None,
+                None,
+                None,
+                Some(""),
+                true,
+            )
+            .await
+            .expect("clear cover")
+            .expect("track exists");
+        assert!(!music_dir.join("covers").join(format!("{}.jpg", added.id)).exists());
+        assert!(cleared.image_url.is_none());
+        assert!(cleared.discord_image_url.is_none());
+
+        // Unknown track ID (e.g. ad-hoc scanned folder track) returns Ok(None) cleanly.
+        let noop = server
+            .update_uploaded_song_in_dir(
+                &music_dir,
+                "local-not-uploaded",
+                Some("Ignored"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("graceful noop");
+        assert!(noop.is_none());
+    }
+
+    #[tokio::test]
+    async fn prunes_missing_files_and_auto_discovers_dropped_audio() {
+        let guard = TempDirGuard::new();
+        let src_dir = guard.path().join("src");
+        let music_dir = guard.path().join("music");
+        fs::create_dir_all(&src_dir).expect("create src");
+
+        let keep_wav = src_dir.join("keep.wav");
+        let gone_wav = src_dir.join("gone.wav");
+        fs::write(&keep_wav, minimal_wav_bytes(1200)).expect("write keep");
+        fs::write(&gone_wav, minimal_wav_bytes(1200)).expect("write gone");
+
+        let server1 = LocalMediaServer::start().await.expect("start server1");
+        let keep = server1
+            .register_uploaded_song_in_dir(
+                &music_dir,
+                keep_wav.to_str().unwrap(),
+                None,
+                Some("Keep Me"),
+                None,
+                None,
+            )
+            .await
+            .expect("register keep");
+        let gone = server1
+            .register_uploaded_song_in_dir(
+                &music_dir,
+                gone_wav.to_str().unwrap(),
+                None,
+                Some("Delete Me"),
+                None,
+                None,
+            )
+            .await
+            .expect("register gone");
+
+        // Delete one audio file directly from disk and drop a brand-new audio file into music_dir.
+        fs::remove_file(music_dir.join("gone.wav")).expect("delete gone.wav");
+        let dropped_bytes = minimal_wav_bytes(2400);
+        fs::write(music_dir.join("ManuallyDropped.wav"), &dropped_bytes)
+            .expect("write manually dropped wav");
+        // Nested files in subdirectories (e.g. covers/) must NOT be auto-discovered as songs.
+        fs::create_dir_all(music_dir.join("nested")).expect("create nested dir");
+        fs::write(music_dir.join("nested").join("IgnoredNested.wav"), minimal_wav_bytes(800))
+            .expect("write nested wav");
+
+        let server2 = LocalMediaServer::start().await.expect("start server2");
+        let loaded = server2
+            .load_uploaded_library_from_dir(&music_dir)
+            .await
+            .expect("load library");
+
+        assert_eq!(loaded.tracks.len(), 2);
+        assert_eq!(loaded.tracks[0].id, keep.id);
+        assert_eq!(loaded.tracks[0].title, "Keep Me");
+        assert_eq!(loaded.tracks[1].title, "ManuallyDropped");
+        assert!(loaded.tracks.iter().all(|t| t.id != gone.id));
+
+        // Verify library.json was updated (pruned gone, persisted ManuallyDropped).
+        let manifest: Vec<UploadedTrackRecord> = serde_json::from_str(
+            &fs::read_to_string(music_dir.join(LIBRARY_FILE_NAME)).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[0].file_name, "keep.wav");
+        assert_eq!(manifest[1].file_name, "ManuallyDropped.wav");
+
+        // Verify dropped track streams over HTTP on server2.
+        let (_, streamed) =
+            fetch_stream_bytes(loaded.tracks[1].local_stream_url.as_deref().unwrap()).await;
+        assert_eq!(streamed, dropped_bytes);
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_entries_in_library_manifest() {
+        let guard = TempDirGuard::new();
+        let music_dir = guard.path().join("music");
+        fs::create_dir_all(&music_dir).expect("create music_dir");
+
+        // Place real files outside music_dir that a traversal payload would try to access.
+        let outside_wav = guard.path().join("secret.wav");
+        let outside_png = guard.path().join("secret.png");
+        fs::write(&outside_wav, minimal_wav_bytes(800)).expect("write outside wav");
+        fs::write(&outside_png, b"\x89PNG\r\n\x1a\nSECRET").expect("write outside png");
+
+        let safe_wav = music_dir.join("legit.wav");
+        fs::write(&safe_wav, minimal_wav_bytes(800)).expect("write legit wav");
+
+        let malicious_manifest = serde_json::json!([
+            {
+                "id": "evil-1",
+                "fileName": "../secret.wav",
+                "title": "Evil Parent",
+                "artist": "Attacker",
+                "album": "Bad",
+                "customCoverFile": "../secret.png",
+                "discordImageUrl": null
+            },
+            {
+                "id": "evil-2",
+                "fileName": "..\\secret.wav",
+                "title": "Evil Backslash",
+                "artist": "Attacker",
+                "album": "Bad",
+                "customCoverFile": null,
+                "discordImageUrl": null
+            },
+            {
+                "id": "local-legit",
+                "fileName": "legit.wav",
+                "title": "Legit Track",
+                "artist": "Valid",
+                "album": "Music",
+                "customCoverFile": "../secret.png",
+                "discordImageUrl": null
+            }
+        ]);
+        fs::write(
+            music_dir.join(LIBRARY_FILE_NAME),
+            serde_json::to_string_pretty(&malicious_manifest).unwrap(),
+        )
+        .expect("write malicious manifest");
+
+        let server = LocalMediaServer::start().await.expect("start server");
+        let loaded = server
+            .load_uploaded_library_from_dir(&music_dir)
+            .await
+            .expect("load library");
+
+        // Traversal records must be rejected and never loaded/registered; legit record has unsafe cover stripped.
+        assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.tracks[0].id, "local-legit");
+        assert!(loaded.tracks[0].image_url.is_none());
+
+        let reg = server.registry.read().await;
+        assert!(!reg.contains_key("evil-1"));
+        assert!(!reg.contains_key("evil-2"));
+        assert!(reg.contains_key("local-legit"));
     }
 }

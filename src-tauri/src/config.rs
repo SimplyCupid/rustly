@@ -107,32 +107,56 @@ fn ensure_writable_dir(dir: &Path) -> bool {
     }
 }
 
-pub fn resolve_config_dir_with(
+fn resolve_portable_dir_with(
     exe_dir: Option<&Path>,
     app_config_dir: Option<&Path>,
+    folder_name: &str,
 ) -> PathBuf {
     if let Some(dir) = exe_dir {
-        let portable_dir = dir.join("config");
+        let portable_dir = dir.join(folder_name);
         if ensure_writable_dir(&portable_dir) {
             return portable_dir;
         }
     }
     if let Some(base) = app_config_dir {
-        let fallback_dir = base.join("config");
+        let fallback_dir = base.join(folder_name);
         let _ = fs::create_dir_all(&fallback_dir);
         return fallback_dir;
     }
-    let temp_fallback = std::env::temp_dir().join("rustly").join("config");
+    let temp_fallback = std::env::temp_dir().join("rustly").join(folder_name);
     let _ = fs::create_dir_all(&temp_fallback);
     temp_fallback
 }
 
-/// Prefer portable `<current_exe_dir>/config` when writable, falling back to `<app_config_dir>/config`.
-pub fn resolve_config_dir(app: &AppHandle) -> PathBuf {
+fn resolve_portable_dir(app: &AppHandle, folder_name: &str) -> PathBuf {
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(Path::parent);
     let app_cfg = app.path().app_config_dir().ok();
-    resolve_config_dir_with(exe_dir, app_cfg.as_deref())
+    resolve_portable_dir_with(exe_dir, app_cfg.as_deref(), folder_name)
+}
+
+pub fn resolve_config_dir_with(
+    exe_dir: Option<&Path>,
+    app_config_dir: Option<&Path>,
+) -> PathBuf {
+    resolve_portable_dir_with(exe_dir, app_config_dir, "config")
+}
+
+/// Prefer portable `<current_exe_dir>/config` when writable, falling back to `<app_config_dir>/config`.
+pub fn resolve_config_dir(app: &AppHandle) -> PathBuf {
+    resolve_portable_dir(app, "config")
+}
+
+pub fn resolve_music_dir_with(
+    exe_dir: Option<&Path>,
+    app_config_dir: Option<&Path>,
+) -> PathBuf {
+    resolve_portable_dir_with(exe_dir, app_config_dir, "music")
+}
+
+/// Prefer portable `<current_exe_dir>/music` when writable, falling back to `<app_config_dir>/music`.
+pub fn resolve_music_dir(app: &AppHandle) -> PathBuf {
+    resolve_portable_dir(app, "music")
 }
 
 pub fn load_config_from_dir(dir: &Path) -> Result<LoadConfigResponse, AppError> {
@@ -377,6 +401,22 @@ mod tests {
 
         let fallback = resolve_config_dir_with(None, Some(&fallback_root));
         assert_eq!(fallback, fallback_root.join("config"));
+        assert!(fallback.is_dir());
+    }
+
+    #[test]
+    fn resolve_music_dir_with_prefers_portable_then_fallback() {
+        let guard = TempDirGuard::new();
+        let portable_root = guard.path().join("portable");
+        let fallback_root = guard.path().join("appdata");
+        fs::create_dir_all(&portable_root).expect("create portable root");
+
+        let resolved = resolve_music_dir_with(Some(&portable_root), Some(&fallback_root));
+        assert_eq!(resolved, portable_root.join("music"));
+        assert!(resolved.is_dir());
+
+        let fallback = resolve_music_dir_with(None, Some(&fallback_root));
+        assert_eq!(fallback, fallback_root.join("music"));
         assert!(fallback.is_dir());
     }
 }

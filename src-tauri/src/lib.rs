@@ -18,7 +18,8 @@ use crate::auth::{
     DEFAULT_REDIRECT_PORT,
 };
 use crate::config::{
-    load_config_from_dir, resolve_config_dir, save_config_to_dir, LoadConfigResponse, UserConfig,
+    load_config_from_dir, resolve_config_dir, resolve_music_dir, save_config_to_dir,
+    LoadConfigResponse, UserConfig,
 };
 use crate::discord_rpc::{DiscordPresencePayload, DiscordRpcManager, DiscordRpcStatus};
 use crate::local_audio::{read_image_data_url, LocalMediaServer};
@@ -36,6 +37,8 @@ pub struct AppState {
     pub discord: DiscordRpcManager,
     pub config_dir: PathBuf,
     pub config_lock: Mutex<()>,
+    pub music_dir: PathBuf,
+    pub music_lock: tokio::sync::Mutex<()>,
 }
 
 #[tauri::command]
@@ -215,16 +218,65 @@ async fn register_local_song(
     image_path: Option<String>,
     custom_title: Option<String>,
     custom_artist: Option<String>,
+    discord_image_url: Option<String>,
 ) -> Result<TrackItem, AppError> {
+    let _guard = state.music_lock.lock().await;
     state
         .local_media
-        .register_single_song(
+        .register_uploaded_song_in_dir(
+            &state.music_dir,
             &audio_path,
             image_path.as_deref(),
             custom_title.as_deref(),
             custom_artist.as_deref(),
+            discord_image_url.as_deref(),
         )
         .await
+}
+
+#[tauri::command]
+async fn load_uploaded_library(state: State<'_, AppState>) -> Result<LocalLibraryPayload, AppError> {
+    let _guard = state.music_lock.lock().await;
+    state
+        .local_media
+        .load_uploaded_library_from_dir(&state.music_dir)
+        .await
+}
+
+#[tauri::command]
+async fn update_uploaded_song(
+    state: State<'_, AppState>,
+    track_id: String,
+    custom_title: Option<String>,
+    custom_artist: Option<String>,
+    image_path: Option<String>,
+    discord_image_url: Option<String>,
+    clear_cover: Option<bool>,
+) -> Result<Option<TrackItem>, AppError> {
+    let _guard = state.music_lock.lock().await;
+    state
+        .local_media
+        .update_uploaded_song_in_dir_with_clear(
+            &state.music_dir,
+            &track_id,
+            custom_title.as_deref(),
+            custom_artist.as_deref(),
+            image_path.as_deref(),
+            discord_image_url.as_deref(),
+            clear_cover.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn open_music_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    {
+        let _guard = state.music_lock.lock().await;
+        std::fs::create_dir_all(&state.music_dir)?;
+    }
+    app.opener()
+        .open_path(state.music_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| AppError::Message(format!("Failed to open music folder: {e}")))
 }
 
 #[tauri::command]
@@ -332,6 +384,8 @@ pub fn run() {
                 .expect("Local media streaming server failed to bind");
             let discord = DiscordRpcManager::new();
             let config_dir = resolve_config_dir(app.handle());
+            let music_dir = resolve_music_dir(app.handle());
+            let _ = std::fs::create_dir_all(&music_dir);
             let initial_config = load_config_from_dir(&config_dir);
             let startup_discord_enabled = initial_config
                 .as_ref()
@@ -353,6 +407,8 @@ pub fn run() {
                 discord,
                 config_dir,
                 config_lock: Mutex::new(()),
+                music_dir,
+                music_lock: tokio::sync::Mutex::new(()),
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -418,6 +474,9 @@ pub fn run() {
             scan_local_folder,
             inspect_local_song,
             register_local_song,
+            load_uploaded_library,
+            update_uploaded_song,
+            open_music_folder,
             load_image_data_url,
             get_default_music_dir,
             update_discord_presence,

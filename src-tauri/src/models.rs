@@ -114,3 +114,17 @@ pub struct LocalLibraryPayload {
     pub folder_path: String,
     pub tracks: Vec<TrackItem>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedTrackRecord {
+    pub id: String,
+    pub file_name: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    #[serde(default)]
+    pub custom_cover_file: Option<String>,
+    #[serde(default)]
+    pub discord_image_url: Option<String>,
+}
