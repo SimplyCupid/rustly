@@ -291,9 +291,27 @@ export const backend = {
     return invoke<DiscordRpcStatus>("update_discord_presence", { payload });
   },
 
-  clearDiscordPresence: async (): Promise<void> => {
+  clearDiscordPresence: async (
+    appId?: string,
+    disconnect = false
+  ): Promise<DiscordRpcStatus | void> => {
     if (!isTauriRuntime()) return;
-    return invoke("clear_discord_presence");
+    return invoke<DiscordRpcStatus>("clear_discord_presence", {
+      appId: appId ?? null,
+      disconnect,
+    });
+  },
+
+  testDiscordConnection: async (appId: string): Promise<DiscordRpcStatus> => {
+    if (!isTauriRuntime()) {
+      return {
+        connected: false,
+        pipeName: null,
+        lastError: "Requires desktop runtime.",
+        activeTitle: null,
+      };
+    }
+    return invoke<DiscordRpcStatus>("test_discord_connection", { appId });
   },
 
   loadUserConfig: async (): Promise<LoadConfigResponse> => {
