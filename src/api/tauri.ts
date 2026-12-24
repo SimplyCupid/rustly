@@ -3,8 +3,10 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  DEFAULT_USER_CONFIG,
   DiscordPresencePayload,
   DiscordRpcStatus,
+  LoadConfigResponse,
   LocalLibraryPayload,
   PlaybackDevice,
   PlaybackState,
@@ -12,7 +14,59 @@ import {
   SearchResults,
   SessionStatus,
   TrackItem,
+  UserConfig,
 } from "../types";
+
+const WEB_CONFIG_STORAGE_KEY = "rustly.userConfig";
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeWebConfig(raw?: Partial<UserConfig> | null): UserConfig {
+  const accentRaw = typeof raw?.accentColor === "string" ? raw.accentColor.trim() : "";
+  const validAccent = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(accentRaw)
+    ? accentRaw
+    : DEFAULT_USER_CONFIG.accentColor;
+
+  return {
+    windowTransparency: clampInt(raw?.windowTransparency, 0, 85, DEFAULT_USER_CONFIG.windowTransparency),
+    menuOpacity: clampInt(raw?.menuOpacity, 15, 95, DEFAULT_USER_CONFIG.menuOpacity),
+    blurPx: clampInt(raw?.blurPx, 8, 60, DEFAULT_USER_CONFIG.blurPx),
+    ambientGlow: clampInt(raw?.ambientGlow, 0, 100, DEFAULT_USER_CONFIG.ambientGlow),
+    cornerRadius: clampInt(raw?.cornerRadius, 12, 34, DEFAULT_USER_CONFIG.cornerRadius),
+    accentColor: validAccent,
+    animationsEnabled:
+      typeof raw?.animationsEnabled === "boolean"
+        ? raw.animationsEnabled
+        : DEFAULT_USER_CONFIG.animationsEnabled,
+    showSpectrum:
+      typeof raw?.showSpectrum === "boolean" ? raw.showSpectrum : DEFAULT_USER_CONFIG.showSpectrum,
+    autoAdvance:
+      typeof raw?.autoAdvance === "boolean" ? raw.autoAdvance : DEFAULT_USER_CONFIG.autoAdvance,
+    discordEnabled:
+      typeof raw?.discordEnabled === "boolean"
+        ? raw.discordEnabled
+        : DEFAULT_USER_CONFIG.discordEnabled,
+    discordAppId:
+      typeof raw?.discordAppId === "string" ? raw.discordAppId : DEFAULT_USER_CONFIG.discordAppId,
+    discordLookupArtwork:
+      typeof raw?.discordLookupArtwork === "boolean"
+        ? raw.discordLookupArtwork
+        : DEFAULT_USER_CONFIG.discordLookupArtwork,
+    discordButtonLabel:
+      typeof raw?.discordButtonLabel === "string"
+        ? raw.discordButtonLabel
+        : DEFAULT_USER_CONFIG.discordButtonLabel,
+    discordButtonUrl:
+      typeof raw?.discordButtonUrl === "string"
+        ? raw.discordButtonUrl
+        : DEFAULT_USER_CONFIG.discordButtonUrl,
+    volumePercent: clampInt(raw?.volumePercent, 0, 100, DEFAULT_USER_CONFIG.volumePercent),
+  };
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -240,6 +294,56 @@ export const backend = {
   clearDiscordPresence: async (): Promise<void> => {
     if (!isTauriRuntime()) return;
     return invoke("clear_discord_presence");
+  },
+
+  loadUserConfig: async (): Promise<LoadConfigResponse> => {
+    if (!isTauriRuntime()) {
+      let parsed: Partial<UserConfig> | null = null;
+      try {
+        const stored = window.localStorage.getItem(WEB_CONFIG_STORAGE_KEY);
+        if (stored) {
+          parsed = JSON.parse(stored) as Partial<UserConfig>;
+        }
+      } catch {
+        parsed = null;
+      }
+      const config = sanitizeWebConfig(parsed);
+      if (!parsed) {
+        try {
+          window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(config));
+        } catch {
+          // Ignore storage quota errors in browser preview mode.
+        }
+      }
+      return {
+        config,
+        configDir: "localStorage",
+        configFile: `localStorage (${WEB_CONFIG_STORAGE_KEY})`,
+      };
+    }
+    return invoke<LoadConfigResponse>("load_user_config");
+  },
+
+  saveUserConfig: async (config: UserConfig): Promise<LoadConfigResponse> => {
+    if (!isTauriRuntime()) {
+      const sanitized = sanitizeWebConfig(config);
+      try {
+        window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(sanitized));
+      } catch {
+        // Ignore storage quota errors in browser preview mode.
+      }
+      return {
+        config: sanitized,
+        configDir: "localStorage",
+        configFile: `localStorage (${WEB_CONFIG_STORAGE_KEY})`,
+      };
+    }
+    return invoke<LoadConfigResponse>("save_user_config", { config });
+  },
+
+  openConfigFolder: async (): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("open_config_folder");
   },
 
   openExternalUrl: async (url: string): Promise<void> => {
