@@ -31,6 +31,7 @@ import {
   DEFAULT_VOLUME_PERCENT,
   DiscordRpcStatus,
   GlassSettings,
+  LocalLibraryPayload,
   PlaybackDevice,
   PlaylistItem,
   SessionStatus,
@@ -45,6 +46,19 @@ function toUserConfig(s: GlassSettings, volumePercent: number): UserConfig {
 function toGlassSettings(cfg: UserConfig): GlassSettings {
   const { volumePercent: _volumePercent, ...glass } = cfg;
   return glass;
+}
+
+function mergeTracksUnique(primary: TrackItem[], secondary: TrackItem[]): TrackItem[] {
+  const seenIds = new Set<string>();
+  const seenUris = new Set<string>();
+  const merged: TrackItem[] = [];
+  for (const t of [...primary, ...secondary]) {
+    if (seenIds.has(t.id) || seenUris.has(t.uri)) continue;
+    seenIds.add(t.id);
+    seenUris.add(t.uri);
+    merged.push(t);
+  }
+  return merged;
 }
 
 export default function App() {
@@ -76,6 +90,7 @@ export default function App() {
 
   const [localTracks, setLocalTracks] = useState<TrackItem[]>([]);
   const [localFolder, setLocalFolder] = useState<string | null>(null);
+  const [uploadsFolder, setUploadsFolder] = useState<string | null>(null);
   const [scanningLocal, setScanningLocal] = useState(false);
 
   const [likedIds, setLikedIds] = useState<Set<string>>(() => new Set());
@@ -110,6 +125,7 @@ export default function App() {
   const configHydratedRef = useRef(false);
   const configSaveTimerRef = useRef<number | null>(null);
   const lastSavedJsonRef = useRef("");
+  const uploadedTrackIdsRef = useRef<Set<string>>(new Set());
 
   const autoAdvanceRef = useRef(settings.autoAdvance);
 
@@ -341,6 +357,32 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Hydrate persisted uploaded songs on startup in the desktop Tauri runtime.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void backend
+      .loadUploadedLibrary()
+      .then((payload) => {
+        if (cancelled) return;
+        setUploadsFolder(payload.folderPath);
+        for (const t of payload.tracks) {
+          uploadedTrackIdsRef.current.add(t.id);
+        }
+        if (payload.tracks.length > 0) {
+          setLocalTracks((prev) => mergeTracksUnique(payload.tracks, prev));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          notify(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notify]);
 
   // Debounce auto-save on user settings or volume changes once hydrated.
   useEffect(() => {
@@ -670,15 +712,38 @@ export default function App() {
     }
   };
 
+  const applyScannedFolderPayload = useCallback(
+    async (payload: LocalLibraryPayload, emptyOrLabel: string) => {
+      const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+      if (uploadsFolder && norm(payload.folderPath) === norm(uploadsFolder)) {
+        const refreshed = await backend.loadUploadedLibrary();
+        setUploadsFolder(refreshed.folderPath);
+        for (const t of refreshed.tracks) {
+          uploadedTrackIdsRef.current.add(t.id);
+        }
+        setLocalFolder(null);
+        setLocalTracks((prev) => mergeTracksUnique(refreshed.tracks, prev));
+        setActiveNav("local");
+        notify(`Loaded ${refreshed.tracks.length} uploaded audio tracks`);
+        return;
+      }
+      setLocalFolder(payload.folderPath);
+      setLocalTracks((prev) => {
+        const uploadedOnly = prev.filter((t) => uploadedTrackIdsRef.current.has(t.id));
+        return mergeTracksUnique(uploadedOnly, payload.tracks);
+      });
+      setActiveNav("local");
+      notify(`Loaded ${payload.tracks.length} ${emptyOrLabel}`);
+    },
+    [notify, uploadsFolder]
+  );
+
   const handlePickLocalFolder = async () => {
     setScanningLocal(true);
     try {
       const payload = await backend.pickAndScanLocalFolder();
       if (payload) {
-        setLocalFolder(payload.folderPath);
-        setLocalTracks(payload.tracks);
-        setActiveNav("local");
-        notify(`Loaded ${payload.tracks.length} local audio tracks`);
+        await applyScannedFolderPayload(payload, "local audio tracks");
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
@@ -691,10 +756,7 @@ export default function App() {
     setScanningLocal(true);
     try {
       const payload = await backend.scanDefaultMusicFolder();
-      setLocalFolder(payload.folderPath);
-      setLocalTracks(payload.tracks);
-      setActiveNav("local");
-      notify(`Loaded ${payload.tracks.length} tracks from Music folder`);
+      await applyScannedFolderPayload(payload, "tracks from Music folder");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1194,8 +1256,22 @@ export default function App() {
                   <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 4 }}>
                     {localFolder
                       ? `Folder: ${localFolder} (${localTracks.length} tracks)`
-                      : "Upload a song with custom title & cover art, or scan a music folder on your PC."}
+                      : localTracks.length > 0
+                        ? `${localTracks.length} saved track${localTracks.length === 1 ? "" : "s"} auto-loaded`
+                        : "Upload a song with custom title & cover art, or scan a music folder on your PC."}
                   </div>
+                  {uploadsFolder && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 4,
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      Uploads folder (auto-loaded on startup): {uploadsFolder}
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
                   <button
@@ -1206,6 +1282,21 @@ export default function App() {
                     <Upload size={15} />
                     <span>Upload Song</span>
                   </button>
+                  {uploadsFolder && (
+                    <button
+                      type="button"
+                      className="glass-pill"
+                      style={{ padding: "9px 15px", fontSize: 13 }}
+                      onClick={() => {
+                        void backend.openMusicFolder().catch((err) => {
+                          notify(err instanceof Error ? err.message : String(err));
+                        });
+                      }}
+                    >
+                      <FolderOpen size={15} />
+                      <span>Open Uploads Folder</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="glass-pill"
@@ -1337,6 +1428,7 @@ export default function App() {
               settings={settings}
               volumePercent={volumePercent}
               localFolder={localFolder}
+              uploadsFolder={uploadsFolder}
               localTrackCount={localTracks.length}
               session={session}
               discordStatus={discordStatus}
@@ -1346,6 +1438,15 @@ export default function App() {
                   notify(err instanceof Error ? err.message : String(err));
                 });
               }}
+              onOpenUploadsFolder={
+                uploadsFolder
+                  ? () => {
+                      void backend.openMusicFolder().catch((err) => {
+                        notify(err instanceof Error ? err.message : String(err));
+                      });
+                    }
+                  : undefined
+              }
               onUpdateSettings={(patch) =>
                 setSettings((prev) => ({ ...prev, ...patch }))
               }
@@ -1548,35 +1649,52 @@ export default function App() {
             return { path, dataUrl };
           }}
           onCancel={() => setUploadDraft(null)}
-          onSave={async ({ title, artist, imagePath, imageDataUrl, discordImageUrl }) => {
+          onSave={async ({ title, artist, imagePath, imageDataUrl, discordImageUrl, clearImage }) => {
             if (uploadDraft.mode === "upload" && uploadDraft.audioPath) {
               const added = await backend.registerLocalSong({
                 audioPath: uploadDraft.audioPath,
                 imagePath,
                 customTitle: title,
                 customArtist: artist,
-              });
-              const trackToAdd: TrackItem = {
-                ...added,
                 discordImageUrl,
-              };
-              const updatedList = [trackToAdd, ...localTracks];
+              });
+              uploadedTrackIdsRef.current.add(added.id);
+              const updatedList = mergeTracksUnique([added], localTracks);
               setLocalTracks(updatedList);
               setActiveNav("local");
               setUploadDraft(null);
-              await playTrack(trackToAdd, updatedList);
-              notify(`Added "${trackToAdd.title}" to Local Audio`);
+              void backend
+                .loadUploadedLibrary()
+                .then((payload) => {
+                  setUploadsFolder(payload.folderPath);
+                  for (const t of payload.tracks) {
+                    uploadedTrackIdsRef.current.add(t.id);
+                  }
+                  setLocalTracks((prev) => mergeTracksUnique(payload.tracks, prev));
+                })
+                .catch(() => {});
+              await playTrack(added, updatedList);
+              notify(`Added "${added.title}" to Local Audio`);
             } else if (uploadDraft.mode === "edit" && uploadDraft.trackId) {
               const targetId = uploadDraft.trackId;
-              const patchTrack = (t: TrackItem): TrackItem =>
-                t.id === targetId
-                  ? { ...t, title, artist, imageUrl: imageDataUrl, discordImageUrl }
-                  : t;
+              const updated = await backend.updateUploadedSong({
+                trackId: targetId,
+                customTitle: title,
+                customArtist: artist,
+                imagePath,
+                discordImageUrl: discordImageUrl ?? "",
+                clearCover: clearImage,
+              });
+              const patchTrack = (t: TrackItem): TrackItem => {
+                if (t.id !== targetId) return t;
+                if (updated) return updated;
+                return { ...t, title, artist, imageUrl: imageDataUrl, discordImageUrl };
+              };
               setLocalTracks((prev) => prev.map(patchTrack));
               setQueue((prev) => prev.map(patchTrack));
               setCurrentTrack((prev) => (prev ? patchTrack(prev) : prev));
               setUploadDraft(null);
-              notify(`Updated "${title}"`);
+              notify(`Updated "${updated?.title ?? title}"`);
             }
           }}
         />
