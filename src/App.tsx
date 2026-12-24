@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { backend, isTauriRuntime } from "./api/tauri";
+import rustlyLogo from "./assets/rustly-logo.png";
 import { GlassAudioEngine } from "./audio/engine";
 import { LocalUploadModal, SongUploadDraft } from "./components/LocalUploadModal";
 import { NowPlayingSheet } from "./components/NowPlayingSheet";
@@ -27,6 +28,7 @@ import { TrackList } from "./components/TrackList";
 import {
   ActiveNav,
   DEFAULT_GLASS_SETTINGS,
+  DiscordRpcStatus,
   GlassSettings,
   PlaybackDevice,
   PlaylistItem,
@@ -37,6 +39,12 @@ import {
 export default function App() {
   const [activeNav, setActiveNav] = useState<ActiveNav>("home");
   const [settings, setSettings] = useState<GlassSettings>(DEFAULT_GLASS_SETTINGS);
+  const [discordStatus, setDiscordStatus] = useState<DiscordRpcStatus>({
+    connected: false,
+    pipeName: null,
+    lastError: null,
+    activeTitle: null,
+  });
   const [selectedPlaylist, setSelectedPlaylist] = useState<PlaylistItem | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -293,6 +301,73 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [session.connected, currentTrack?.source]);
 
+  // Keep Discord Rich Presence synced on track, play/pause, seek, and settings changes.
+  const progressRef = useRef(progressMs);
+  progressRef.current = progressMs;
+
+  const syncDiscordTrack = useCallback(
+    async (
+      track: TrackItem,
+      progMs: number,
+      playing: boolean,
+      durMs: number
+    ): Promise<DiscordRpcStatus | null> => {
+      if (!isTauriRuntime() || !settings.discordEnabled || !settings.discordAppId.trim()) {
+        return null;
+      }
+      try {
+        const st = await backend.updateDiscordPresence({
+          enabled: settings.discordEnabled,
+          appId: settings.discordAppId,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          imageUrl: track.imageUrl ?? null,
+          durationMs: durMs,
+          progressMs: progMs,
+          isPlaying: playing,
+          buttonLabel: settings.discordButtonLabel,
+          buttonUrl: settings.discordButtonUrl,
+        });
+        setDiscordStatus(st);
+        return st;
+      } catch {
+        return null;
+      }
+    },
+    [
+      settings.discordEnabled,
+      settings.discordAppId,
+      settings.discordButtonLabel,
+      settings.discordButtonUrl,
+    ]
+  );
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (!settings.discordEnabled || !settings.discordAppId.trim()) {
+      void backend.clearDiscordPresence();
+      setDiscordStatus({
+        connected: false,
+        pipeName: null,
+        lastError: settings.discordEnabled
+          ? "Enter your Discord Application ID in Settings to broadcast to Discord."
+          : null,
+        activeTitle: null,
+      });
+      return;
+    }
+    if (!currentTrack) {
+      void backend.clearDiscordPresence();
+      setDiscordStatus((prev) => ({ ...prev, activeTitle: null }));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncDiscordTrack(currentTrack, progressRef.current, isPlaying, durationMs);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [currentTrack, isPlaying, durationMs, settings.discordEnabled, settings.discordAppId, syncDiscordTrack]);
+
   // Global keyboard shortcuts: Ctrl+K (search) and Space (play/pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -377,6 +452,9 @@ export default function App() {
       }
     } else {
       engineRef.current?.seek(ms);
+    }
+    if (currentTrack) {
+      void syncDiscordTrack(currentTrack, ms, isPlaying, durationMs);
     }
   };
 
@@ -669,9 +747,14 @@ export default function App() {
                       display: "grid",
                       placeItems: "center",
                       background: "var(--glass-placeholder-bg)",
+                      padding: 16,
                     }}
                   >
-                    <Disc3 size={56} color="var(--text-secondary)" />
+                    <img
+                      src={rustlyLogo}
+                      alt="Rustly"
+                      style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                    />
                   </div>
                 )}
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1090,6 +1173,7 @@ export default function App() {
               localFolder={localFolder}
               localTrackCount={localTracks.length}
               session={session}
+              discordStatus={discordStatus}
               onUpdateSettings={(patch) =>
                 setSettings((prev) => ({ ...prev, ...patch }))
               }
@@ -1107,6 +1191,38 @@ export default function App() {
                 void backend.disconnectSpotify().then((s) => {
                   setSession(s);
                   notify("Spotify session wiped from RAM.");
+                });
+              }}
+              onTestDiscordPresence={() => {
+                if (!settings.discordAppId.trim()) {
+                  notify("Paste your Discord Application ID first.");
+                  return;
+                }
+                const sample: TrackItem = currentTrack ?? {
+                  id: "discord-test",
+                  uri: "rustly:test",
+                  title: "Rustly Desktop Player",
+                  artist: "SimplyCupid",
+                  album: "Liquid Glass Edition",
+                  durationMs: 0,
+                  imageUrl: null,
+                  source: "local",
+                  localStreamUrl: null,
+                  accentColors: [],
+                };
+                void syncDiscordTrack(
+                  sample,
+                  currentTrack ? progressMs : 0,
+                  currentTrack ? isPlaying : false,
+                  currentTrack ? durationMs : 0
+                ).then((st) => {
+                  if (st) {
+                    notify(
+                      st.connected
+                        ? "Discord Rich Presence updated."
+                        : st.lastError ?? "Could not reach Discord IPC."
+                    );
+                  }
                 });
               }}
             />

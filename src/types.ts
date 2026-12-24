@@ -69,6 +69,27 @@ export interface LocalLibraryPayload {
   tracks: TrackItem[];
 }
 
+export interface DiscordRpcStatus {
+  connected: boolean;
+  pipeName?: string | null;
+  lastError?: string | null;
+  activeTitle?: string | null;
+}
+
+export interface DiscordPresencePayload {
+  enabled: boolean;
+  appId: string;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  imageUrl?: string | null;
+  durationMs: number;
+  progressMs: number;
+  isPlaying: boolean;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+}
+
 export interface GlassSettings {
   windowTransparency: number; // 0..85 (% see-through; 0 = opaque window background)
   menuOpacity: number;        // 15..95 (%)
@@ -79,6 +100,10 @@ export interface GlassSettings {
   animationsEnabled: boolean;
   showSpectrum: boolean;
   autoAdvance: boolean;
+  discordEnabled: boolean;
+  discordAppId: string;
+  discordButtonLabel: string;
+  discordButtonUrl: string;
 }
 
 export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
@@ -91,6 +116,10 @@ export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
   animationsEnabled: true,
   showSpectrum: true,
   autoAdvance: true,
+  discordEnabled: true,
+  discordAppId: "1585742627410542774",
+  discordButtonLabel: "Download Rustly",
+  discordButtonUrl: "https://github.com/SimplyCupid/rustly",
 };
 
 export type ActiveNav = "home" | "search" | "library" | "local" | "playlist" | "settings";
