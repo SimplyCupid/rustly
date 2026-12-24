@@ -496,9 +496,10 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    if (!settings.discordEnabled || !settings.discordAppId.trim()) {
+    const trimmedAppId = settings.discordAppId.trim();
+    if (!settings.discordEnabled || !trimmedAppId) {
       discordRequestSeqRef.current += 1;
-      void backend.clearDiscordPresence();
+      void backend.clearDiscordPresence(trimmedAppId || undefined, true);
       setDiscordStatus({
         connected: false,
         pipeName: null,
@@ -509,9 +510,21 @@ export default function App() {
       });
       return;
     }
-    if (!currentTrack) {
-      discordRequestSeqRef.current += 1;
-      void backend.clearDiscordPresence();
+    if (!currentTrack || !isPlaying) {
+      const reqSeq = ++discordRequestSeqRef.current;
+      void backend
+        .clearDiscordPresence(trimmedAppId)
+        .then((st) => {
+          if (reqSeq === discordRequestSeqRef.current && st) {
+            setDiscordStatus((prev) => ({
+              connected: st.connected,
+              pipeName: st.connected ? st.pipeName : null,
+              lastError: st.connected ? null : prev.lastError,
+              activeTitle: null,
+            }));
+          }
+        })
+        .catch(() => {});
       setDiscordStatus((prev) => ({ ...prev, activeTitle: null }));
       return;
     }
@@ -604,8 +617,8 @@ export default function App() {
     } else {
       engineRef.current?.seek(ms);
     }
-    if (currentTrack) {
-      void syncDiscordTrack(currentTrack, ms, isPlaying, durationMs);
+    if (currentTrack && isPlaying) {
+      void syncDiscordTrack(currentTrack, ms, true, durationMs);
     }
   };
 
@@ -1362,36 +1375,46 @@ export default function App() {
                 });
               }}
               onTestDiscordPresence={() => {
-                if (!settings.discordAppId.trim()) {
+                const appId = settings.discordAppId.trim();
+                if (!appId) {
                   notify("Paste your Discord Application ID first.");
                   return;
                 }
-                const sample: TrackItem = currentTrack ?? {
-                  id: "discord-test",
-                  uri: "rustly:test",
-                  title: "Rustly Desktop Player",
-                  artist: "SimplyCupid",
-                  album: "Liquid Glass Edition",
-                  durationMs: 0,
-                  imageUrl: null,
-                  source: "local",
-                  localStreamUrl: null,
-                  accentColors: [],
-                };
-                void syncDiscordTrack(
-                  sample,
-                  currentTrack ? progressMs : 0,
-                  currentTrack ? isPlaying : false,
-                  currentTrack ? durationMs : 0
-                ).then((st) => {
-                  if (st) {
+                if (currentTrack && isPlaying && settings.discordEnabled) {
+                  void syncDiscordTrack(
+                    currentTrack,
+                    progressRef.current,
+                    true,
+                    durationMs
+                  ).then((st) => {
+                    if (st) {
+                      notify(
+                        st.connected
+                          ? `Discord Rich Presence updated for "${currentTrack.title}".`
+                          : st.lastError ?? "Could not reach Discord IPC."
+                      );
+                    }
+                  });
+                  return;
+                }
+                const reqSeq = ++discordRequestSeqRef.current;
+                void backend
+                  .testDiscordConnection(appId)
+                  .then((st) => {
+                    if (reqSeq === discordRequestSeqRef.current) {
+                      setDiscordStatus({ ...st, activeTitle: null });
+                    }
                     notify(
                       st.connected
-                        ? "Discord Rich Presence updated."
+                        ? settings.discordEnabled
+                          ? "Connected to Discord — play a song to show live Rich Presence (hidden while idle)."
+                          : "Connected to Discord — enable Rich Presence above and play a song to broadcast."
                         : st.lastError ?? "Could not reach Discord IPC."
                     );
-                  }
-                });
+                  })
+                  .catch((err) => {
+                    notify(err instanceof Error ? err.message : String(err));
+                  });
               }}
             />
           )}
