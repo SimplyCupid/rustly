@@ -269,9 +269,36 @@ export const backend = {
     imagePath?: string | null;
     customTitle?: string | null;
     customArtist?: string | null;
+    discordImageUrl?: string | null;
   }): Promise<TrackItem> => {
     assertTauri();
     return invoke<TrackItem>("register_local_song", params);
+  },
+
+  loadUploadedLibrary: async (): Promise<LocalLibraryPayload> => {
+    if (!isTauriRuntime()) {
+      return { folderPath: "", tracks: [] };
+    }
+    return invoke<LocalLibraryPayload>("load_uploaded_library");
+  },
+
+  updateUploadedSong: async (params: {
+    trackId: string;
+    customTitle?: string | null;
+    customArtist?: string | null;
+    imagePath?: string | null;
+    discordImageUrl?: string | null;
+    clearCover?: boolean;
+  }): Promise<TrackItem | null> => {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    return invoke<TrackItem | null>("update_uploaded_song", params);
+  },
+
+  openMusicFolder: async (): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("open_music_folder");
   },
 
   loadImageDataUrl: async (imagePath: string): Promise<string> => {
