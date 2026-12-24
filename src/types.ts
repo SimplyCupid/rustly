@@ -110,7 +110,7 @@ export interface GlassSettings {
 }
 
 export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
-  windowTransparency: 10,
+  windowTransparency: 0,
   menuOpacity: 74,
   blurPx: 36,
   ambientGlow: 0,
@@ -125,5 +125,22 @@ export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
   discordButtonLabel: "Download Rustly",
   discordButtonUrl: "https://github.com/SimplyCupid/rustly",
 };
+
+export const DEFAULT_VOLUME_PERCENT = 72;
+
+export interface UserConfig extends GlassSettings {
+  volumePercent: number;
+}
+
+export const DEFAULT_USER_CONFIG: UserConfig = {
+  ...DEFAULT_GLASS_SETTINGS,
+  volumePercent: DEFAULT_VOLUME_PERCENT,
+};
+
+export interface LoadConfigResponse {
+  config: UserConfig;
+  configDir: string;
+  configFile: string;
+}
 
 export type ActiveNav = "home" | "search" | "library" | "local" | "playlist" | "settings";

@@ -28,13 +28,24 @@ import { TrackList } from "./components/TrackList";
 import {
   ActiveNav,
   DEFAULT_GLASS_SETTINGS,
+  DEFAULT_VOLUME_PERCENT,
   DiscordRpcStatus,
   GlassSettings,
   PlaybackDevice,
   PlaylistItem,
   SessionStatus,
   TrackItem,
+  UserConfig,
 } from "./types";
+
+function toUserConfig(s: GlassSettings, volumePercent: number): UserConfig {
+  return { ...s, volumePercent };
+}
+
+function toGlassSettings(cfg: UserConfig): GlassSettings {
+  const { volumePercent: _volumePercent, ...glass } = cfg;
+  return glass;
+}
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<ActiveNav>("home");
@@ -74,7 +85,8 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [progressMs, setProgressMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
-  const [volumePercent, setVolumePercent] = useState(72);
+  const [volumePercent, setVolumePercent] = useState(DEFAULT_VOLUME_PERCENT);
+  const [configPath, setConfigPath] = useState<string | null>(null);
   const [shuffle, setShuffle] = useState(false);
   const [repeatMode, setRepeatMode] = useState<"off" | "context" | "track">("off");
   const [spectrum, setSpectrum] = useState<number[]>(() => new Array(16).fill(0.08));
@@ -95,6 +107,9 @@ export default function App() {
   const playRequestSeqRef = useRef(0);
   const discordRequestSeqRef = useRef(0);
   const spotifySkipPollTimerRef = useRef<number | null>(null);
+  const configHydratedRef = useRef(false);
+  const configSaveTimerRef = useRef<number | null>(null);
+  const lastSavedJsonRef = useRef("");
 
   const autoAdvanceRef = useRef(settings.autoAdvance);
 
@@ -284,6 +299,70 @@ export default function App() {
       engine.stop();
     };
   }, [clearSpotifySkipPoll, handleNext]);
+
+  const persistUserConfig = useCallback(
+    (snapshot: UserConfig, reportError = false) => {
+      lastSavedJsonRef.current = JSON.stringify(snapshot);
+      void backend
+        .saveUserConfig(snapshot)
+        .then((res) => {
+          setConfigPath(res.configFile);
+        })
+        .catch((err) => {
+          lastSavedJsonRef.current = "";
+          if (reportError) {
+            notify(err instanceof Error ? err.message : String(err));
+          }
+        });
+    },
+    [notify]
+  );
+
+  // Hydrate persisted user preferences on mount before allowing auto-saves.
+  useEffect(() => {
+    let cancelled = false;
+    void backend
+      .loadUserConfig()
+      .then((res) => {
+        if (cancelled) return;
+        const nextSettings = toGlassSettings(res.config);
+        const normalized = toUserConfig(nextSettings, res.config.volumePercent);
+        lastSavedJsonRef.current = JSON.stringify(normalized);
+        configHydratedRef.current = true;
+        setConfigPath(res.configFile);
+        setSettings(nextSettings);
+        setVolumePercent(res.config.volumePercent);
+        engineRef.current?.setVolume(res.config.volumePercent);
+      })
+      .catch(() => {
+        // Keep configHydratedRef false if loading failed so defaults cannot overwrite user settings.json.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounce auto-save on user settings or volume changes once hydrated.
+  useEffect(() => {
+    if (!configHydratedRef.current) return;
+    const snapshot = toUserConfig(settings, volumePercent);
+    if (JSON.stringify(snapshot) === lastSavedJsonRef.current) return;
+
+    if (configSaveTimerRef.current !== null) {
+      window.clearTimeout(configSaveTimerRef.current);
+    }
+    configSaveTimerRef.current = window.setTimeout(() => {
+      configSaveTimerRef.current = null;
+      persistUserConfig(snapshot);
+    }, 200);
+
+    return () => {
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current);
+        configSaveTimerRef.current = null;
+      }
+    };
+  }, [persistUserConfig, settings, volumePercent]);
 
   // Real-time spectrum animation loop while playing local or Spotify tracks
   useEffect(() => {
@@ -1248,10 +1327,25 @@ export default function App() {
               localTrackCount={localTracks.length}
               session={session}
               discordStatus={discordStatus}
+              configPath={configPath}
+              onOpenConfigFolder={() => {
+                void backend.openConfigFolder().catch((err) => {
+                  notify(err instanceof Error ? err.message : String(err));
+                });
+              }}
               onUpdateSettings={(patch) =>
                 setSettings((prev) => ({ ...prev, ...patch }))
               }
-              onResetSettings={() => setSettings(DEFAULT_GLASS_SETTINGS)}
+              onResetSettings={() => {
+                if (configSaveTimerRef.current !== null) {
+                  window.clearTimeout(configSaveTimerRef.current);
+                  configSaveTimerRef.current = null;
+                }
+                setSettings(DEFAULT_GLASS_SETTINGS);
+                if (configHydratedRef.current) {
+                  persistUserConfig(toUserConfig(DEFAULT_GLASS_SETTINGS, volumePercent), true);
+                }
+              }}
               onVolumeChange={(pct) => void handleVolumeChange(pct)}
               onPickLocalFolder={() => void handlePickLocalFolder()}
               onScanDefaultMusic={() => void handleScanDefaultMusic()}
