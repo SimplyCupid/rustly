@@ -60,6 +60,8 @@ pub struct TrackItem {
     pub album: String,
     pub duration_ms: u64,
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub discord_image_url: Option<String>,
     pub source: TrackSource,
     pub local_stream_url: Option<String>,
     pub accent_colors: Vec<String>,

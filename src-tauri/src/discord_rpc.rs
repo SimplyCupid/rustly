@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +12,10 @@ pub const DEFAULT_FALLBACK_IMAGE_URL: &str =
 pub const DEFAULT_BUTTON_LABEL: &str = "Download Rustly";
 pub const DEFAULT_BUTTON_URL: &str = "https://github.com/SimplyCupid/rustly";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordPresencePayload {
@@ -20,6 +25,8 @@ pub struct DiscordPresencePayload {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub image_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub lookup_public_artwork: bool,
     pub duration_ms: u64,
     pub progress_ms: u64,
     pub is_playing: bool,
@@ -50,11 +57,106 @@ struct RpcConnection {
 #[derive(Clone, Default)]
 pub struct DiscordRpcManager {
     inner: Arc<Mutex<RpcConnection>>,
+    artwork_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl DiscordRpcManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn update_presence_with_http(
+        &self,
+        http: &reqwest::Client,
+        mut req: DiscordPresencePayload,
+    ) -> DiscordRpcStatus {
+        let app_id_trimmed = req.app_id.trim();
+        let has_valid_app_id =
+            !app_id_trimmed.is_empty() && app_id_trimmed.chars().all(|c| c.is_ascii_digit());
+        let clean_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+
+        if req.enabled && has_valid_app_id {
+            if let Some(title) = clean_title {
+                let has_https = req
+                    .image_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(is_valid_https_image_url);
+                if has_https {
+                    req.image_url = req.image_url.map(|u| u.trim().to_string());
+                } else if req.lookup_public_artwork {
+                    if let Some(url) = self
+                        .resolve_artwork_url(http, &title, req.artist.as_deref())
+                        .await
+                    {
+                        req.image_url = Some(url);
+                    }
+                }
+            }
+        }
+
+        let manager = self.clone();
+        match tokio::task::spawn_blocking(move || manager.update_presence(req)).await {
+            Ok(status) => status,
+            Err(err) => DiscordRpcStatus {
+                connected: false,
+                pipe_name: None,
+                last_error: Some(format!("Discord RPC worker failed: {err}")),
+                active_title: None,
+            },
+        }
+    }
+
+    async fn resolve_artwork_url(
+        &self,
+        http: &reqwest::Client,
+        title: &str,
+        artist: Option<&str>,
+    ) -> Option<String> {
+        let key = artwork_cache_key(title, artist);
+        if let Ok(cache) = self.artwork_cache.lock() {
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+
+        let terms = build_itunes_search_terms(title, artist);
+        if terms.is_empty() {
+            return None;
+        }
+
+        let mut found: Option<String> = None;
+        let mut completed_lookup = true;
+
+        for term in terms {
+            match query_itunes_artwork(http, &term).await {
+                Ok(Some(url)) => {
+                    found = Some(url);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(()) => {
+                    completed_lookup = false;
+                    break;
+                }
+            }
+        }
+
+        if found.is_some() || completed_lookup {
+            if let Ok(mut cache) = self.artwork_cache.lock() {
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+                cache.insert(key, found.clone());
+            }
+        }
+
+        found
     }
 
     pub fn update_presence(&self, req: DiscordPresencePayload) -> DiscordRpcStatus {
@@ -312,12 +414,7 @@ pub fn build_activity_json(
     };
 
     let large_image = match req.image_url.as_deref().map(str::trim) {
-        Some(url)
-            if (url.starts_with("https://") || url.starts_with("http://"))
-                && url.len() <= 256 =>
-        {
-            url.to_string()
-        }
+        Some(url) if is_valid_https_image_url(url) => url.to_string(),
         _ => DEFAULT_FALLBACK_IMAGE_URL.to_string(),
     };
 
@@ -366,6 +463,87 @@ pub fn build_activity_json(
     }
 
     Some(activity)
+}
+
+fn is_valid_https_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") && trimmed.len() <= 256 && trimmed.chars().count() <= 256
+}
+
+fn is_generic_artist(artist: &str) -> bool {
+    matches!(
+        artist.trim().to_ascii_lowercase().as_str(),
+        "" | "local artist" | "unknown artist" | "unknown" | "various artists" | "artist"
+    )
+}
+
+fn artwork_cache_key(title: &str, artist: Option<&str>) -> String {
+    let norm_title = title.trim().to_lowercase();
+    let norm_artist = artist
+        .map(str::trim)
+        .filter(|a| !is_generic_artist(a))
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    format!("{norm_title}\x1f{norm_artist}")
+}
+
+pub fn build_itunes_search_terms(title: &str, artist: Option<&str>) -> Vec<String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Vec::new();
+    }
+    let clean_artist = artist.map(str::trim).filter(|a| !is_generic_artist(a));
+
+    let mut terms = Vec::with_capacity(2);
+    if let Some(a) = clean_artist {
+        let combined = format!("{a} {clean_title}");
+        if !combined.eq_ignore_ascii_case(clean_title) {
+            terms.push(combined);
+        }
+    }
+    terms.push(clean_title.to_string());
+    terms
+}
+
+pub fn parse_itunes_artwork_url(body: &Value) -> Option<String> {
+    let raw = body
+        .get("results")?
+        .as_array()?
+        .first()?
+        .get("artworkUrl100")?
+        .as_str()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let upgraded = raw.replace("100x100bb", "600x600bb");
+    if is_valid_https_image_url(&upgraded) {
+        Some(upgraded)
+    } else {
+        None
+    }
+}
+
+async fn query_itunes_artwork(http: &reqwest::Client, term: &str) -> Result<Option<String>, ()> {
+    let resp = http
+        .get("https://itunes.apple.com/search")
+        .timeout(Duration::from_secs(4))
+        .query(&[
+            ("term", term),
+            ("media", "music"),
+            ("entity", "song"),
+            ("limit", "1"),
+        ])
+        .send()
+        .await
+        .map_err(|_| ())?;
+
+    if !resp.status().is_success() {
+        return Err(());
+    }
+
+    let body: Value = resp.json().await.map_err(|_| ())?;
+    Ok(parse_itunes_artwork_url(&body))
 }
 
 fn is_type_rejection(err: &str) -> bool {
@@ -523,6 +701,7 @@ mod tests {
             artist: Some("M83".to_string()),
             album: Some("Hurry Up, We're Dreaming".to_string()),
             image_url: Some("https://i.scdn.co/image/ab67616d0000b273sample".to_string()),
+            lookup_public_artwork: true,
             duration_ms: 243_000,
             progress_ms: 43_000,
             is_playing: true,
@@ -600,7 +779,95 @@ mod tests {
             Some("Invalid payload")
         );
         let ready_body = json!({"cmd": "DISPATCH", "evt": "READY"});
-        assert!(extract_discord_error(1, &ready_body).is_none());
+        assert_eq!(extract_discord_error(1, &ready_body), None);
+    }
+
+    #[test]
+    fn parses_and_upgrades_itunes_artwork_url() {
+        let valid = json!({
+            "resultCount": 1,
+            "results": [{
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/73/c6/ed/73c6edb3/cover.jpg/100x100bb.jpg"
+            }]
+        });
+        assert_eq!(
+            parse_itunes_artwork_url(&valid).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/73/c6/ed/73c6edb3/cover.jpg/600x600bb.jpg")
+        );
+
+        let empty = json!({ "resultCount": 0, "results": [] });
+        assert_eq!(parse_itunes_artwork_url(&empty), None);
+
+        let insecure = json!({
+            "results": [{ "artworkUrl100": "http://example.com/100x100bb.jpg" }]
+        });
+        assert_eq!(parse_itunes_artwork_url(&insecure), None);
+
+        let long_path = "a".repeat(250);
+        let too_long = json!({
+            "results": [{ "artworkUrl100": format!("https://example.com/{long_path}/100x100bb.jpg") }]
+        });
+        assert_eq!(parse_itunes_artwork_url(&too_long), None);
+    }
+
+    #[test]
+    fn builds_itunes_search_terms_ignoring_generic_artists() {
+        assert_eq!(
+            build_itunes_search_terms("Midnight City", Some("M83")),
+            vec!["M83 Midnight City".to_string(), "Midnight City".to_string()]
+        );
+        assert_eq!(
+            build_itunes_search_terms("Midnight City", Some("Local Artist")),
+            vec!["Midnight City".to_string()]
+        );
+        assert_eq!(
+            build_itunes_search_terms("Midnight City", Some("  unknown artist ")),
+            vec!["Midnight City".to_string()]
+        );
+        assert_eq!(
+            build_itunes_search_terms("Midnight City", None),
+            vec!["Midnight City".to_string()]
+        );
+        assert!(build_itunes_search_terms("   ", Some("M83")).is_empty());
+    }
+
+    #[test]
+    fn normalizes_artwork_cache_keys_and_serde_defaults() {
+        assert_eq!(
+            artwork_cache_key("Midnight City", Some("Local Artist")),
+            artwork_cache_key("  midnight city ", Some("Unknown Artist"))
+        );
+        assert_eq!(
+            artwork_cache_key("Midnight City", None),
+            artwork_cache_key("Midnight City", Some("Local Artist"))
+        );
+        assert_ne!(
+            artwork_cache_key("Midnight City", Some("M83")),
+            artwork_cache_key("Midnight City", Some("Local Artist"))
+        );
+
+        let payload: DiscordPresencePayload = serde_json::from_value(json!({
+            "enabled": true,
+            "appId": "1585742627410542774",
+            "title": "Midnight City",
+            "durationMs": 243000,
+            "progressMs": 1000,
+            "isPlaying": true
+        }))
+        .unwrap();
+        assert!(payload.lookup_public_artwork);
+    }
+
+    #[test]
+    fn rejects_non_https_and_oversized_image_urls_in_activity() {
+        let mut req = sample_payload();
+        req.image_url = Some("http://127.0.0.1:8080/cover.png".to_string());
+        let activity = build_activity_json(&req, 2, 1_700_000_100).unwrap();
+        assert_eq!(activity["assets"]["large_image"], DEFAULT_FALLBACK_IMAGE_URL);
+
+        req.image_url = Some(format!("https://example.com/{}.jpg", "x".repeat(250)));
+        let activity_long = build_activity_json(&req, 2, 1_700_000_100).unwrap();
+        assert_eq!(activity_long["assets"]["large_image"], DEFAULT_FALLBACK_IMAGE_URL);
     }
 
     #[test]
@@ -613,6 +880,7 @@ mod tests {
             artist: Some("Rustly".to_string()),
             album: None,
             image_url: None,
+            lookup_public_artwork: true,
             duration_ms: 10_000,
             progress_ms: 0,
             is_playing: true,
@@ -639,6 +907,7 @@ mod tests {
             artist: Some("M83".to_string()),
             album: Some("Hurry Up, We're Dreaming".to_string()),
             image_url: Some("https://i.scdn.co/image/ab67616d0000b273sample".to_string()),
+            lookup_public_artwork: true,
             duration_ms: 243_000,
             progress_ms: 43_000,
             is_playing: true,
@@ -683,6 +952,7 @@ mod tests {
             artist: Some("SimplyCupid".to_string()),
             album: Some("Liquid Glass Edition".to_string()),
             image_url: None,
+            lookup_public_artwork: true,
             duration_ms: 0,
             progress_ms: 0,
             is_playing: false,
@@ -724,6 +994,54 @@ mod tests {
         println!("MANAGER_SET_ACTIVITY_STATUS: {:?}", status);
         assert!(status.connected, "Expected connected=true, got {:?}", status);
         assert!(status.last_error.is_none(), "Expected no error, got {:?}", status.last_error);
+        manager.clear_blocking();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_itunes_lookup_and_discord_presence() {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let manager = DiscordRpcManager::new();
+
+        let looked_up = manager
+            .resolve_artwork_url(&http, "Midnight City", Some("M83"))
+            .await
+            .expect("Expected live iTunes Search API to return artwork for M83 - Midnight City");
+        println!("LIVE_ITUNES_ARTWORK_URL: {looked_up}");
+        assert!(looked_up.starts_with("https://"));
+        assert!(looked_up.contains("600x600bb"));
+        assert!(looked_up.len() <= 256);
+
+        let local_track_payload = DiscordPresencePayload {
+            enabled: true,
+            app_id: "1585742627410542774".to_string(),
+            title: Some("Midnight City".to_string()),
+            artist: Some("Local Artist".to_string()),
+            album: Some("Local Folder".to_string()),
+            image_url: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+            lookup_public_artwork: true,
+            duration_ms: 243_000,
+            progress_ms: 12_000,
+            is_playing: true,
+            button_label: Some("Download Rustly".to_string()),
+            button_url: Some("https://github.com/SimplyCupid/rustly".to_string()),
+        };
+
+        let status = manager
+            .update_presence_with_http(&http, local_track_payload)
+            .await;
+        println!("LIVE_LOCAL_ITUNES_RPC_STATUS: {:?}", status);
+        assert!(status.connected, "Expected connected=true, got {:?}", status);
+        assert!(status.last_error.is_none(), "Expected no error, got {:?}", status.last_error);
+
+        let key = artwork_cache_key("Midnight City", Some("Local Artist"));
+        let cached = manager.artwork_cache.lock().unwrap().get(&key).cloned().flatten();
+        println!("LIVE_CACHE_LOCAL_ARTIST_URL: {:?}", cached);
+        assert!(cached.as_deref().is_some_and(|u| u.starts_with("https://") && u.contains("600x600bb")));
+
         manager.clear_blocking();
     }
 }

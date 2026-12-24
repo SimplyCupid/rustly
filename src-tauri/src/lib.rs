@@ -22,6 +22,7 @@ use crate::models::{
 use crate::spotify::SpotifyClient;
 
 pub struct AppState {
+    pub http: Client,
     pub auth: InMemoryAuth,
     pub spotify: SpotifyClient,
     pub local_media: LocalMediaServer,
@@ -236,10 +237,10 @@ async fn update_discord_presence(
     state: State<'_, AppState>,
     payload: DiscordPresencePayload,
 ) -> Result<DiscordRpcStatus, AppError> {
-    let discord = state.discord.clone();
-    tokio::task::spawn_blocking(move || discord.update_presence(payload))
-        .await
-        .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
+    Ok(state
+        .discord
+        .update_presence_with_http(&state.http, payload)
+        .await)
 }
 
 #[tauri::command]
@@ -261,12 +262,13 @@ pub fn run() {
                 .build()
                 .expect("HTTP client initialization failed");
             let auth = InMemoryAuth::new(http.clone());
-            let spotify = SpotifyClient::new(http, auth.clone());
+            let spotify = SpotifyClient::new(http.clone(), auth.clone());
             let local_media = tauri::async_runtime::block_on(LocalMediaServer::start())
                 .expect("Local media streaming server failed to bind");
             let discord = DiscordRpcManager::new();
 
             app.manage(AppState {
+                http,
                 auth,
                 spotify,
                 local_media,

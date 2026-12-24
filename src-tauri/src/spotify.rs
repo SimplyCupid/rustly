@@ -508,6 +508,7 @@ fn map_track(raw: RawTrack) -> TrackItem {
         album,
         duration_ms: raw.duration_ms,
         image_url,
+        discord_image_url: None,
         source: TrackSource::Spotify,
         local_stream_url: None,
         accent_colors,
