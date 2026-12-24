@@ -322,7 +322,8 @@ export default function App() {
           title: track.title,
           artist: track.artist,
           album: track.album,
-          imageUrl: track.imageUrl ?? null,
+          imageUrl: track.discordImageUrl?.trim() || track.imageUrl || null,
+          lookupPublicArtwork: settings.discordLookupArtwork,
           durationMs: durMs,
           progressMs: progMs,
           isPlaying: playing,
@@ -338,6 +339,7 @@ export default function App() {
     [
       settings.discordEnabled,
       settings.discordAppId,
+      settings.discordLookupArtwork,
       settings.discordButtonLabel,
       settings.discordButtonUrl,
     ]
@@ -549,6 +551,7 @@ export default function App() {
         initialTitle: preview.title,
         initialArtist: preview.artist,
         initialImageUrl: preview.imageUrl ?? null,
+        initialDiscordImageUrl: preview.discordImageUrl ?? null,
       });
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
@@ -563,6 +566,7 @@ export default function App() {
       initialTitle: track.title,
       initialArtist: track.artist,
       initialImageUrl: track.imageUrl ?? null,
+      initialDiscordImageUrl: track.discordImageUrl ?? null,
     });
   };
 
@@ -1357,7 +1361,7 @@ export default function App() {
             return { path, dataUrl };
           }}
           onCancel={() => setUploadDraft(null)}
-          onSave={async ({ title, artist, imagePath, imageDataUrl }) => {
+          onSave={async ({ title, artist, imagePath, imageDataUrl, discordImageUrl }) => {
             if (uploadDraft.mode === "upload" && uploadDraft.audioPath) {
               const added = await backend.registerLocalSong({
                 audioPath: uploadDraft.audioPath,
@@ -1365,17 +1369,21 @@ export default function App() {
                 customTitle: title,
                 customArtist: artist,
               });
-              const updatedList = [added, ...localTracks];
+              const trackToAdd: TrackItem = {
+                ...added,
+                discordImageUrl,
+              };
+              const updatedList = [trackToAdd, ...localTracks];
               setLocalTracks(updatedList);
               setActiveNav("local");
               setUploadDraft(null);
-              await playTrack(added, updatedList);
-              notify(`Added "${added.title}" to Local Audio`);
+              await playTrack(trackToAdd, updatedList);
+              notify(`Added "${trackToAdd.title}" to Local Audio`);
             } else if (uploadDraft.mode === "edit" && uploadDraft.trackId) {
               const targetId = uploadDraft.trackId;
               const patchTrack = (t: TrackItem): TrackItem =>
                 t.id === targetId
-                  ? { ...t, title, artist, imageUrl: imageDataUrl }
+                  ? { ...t, title, artist, imageUrl: imageDataUrl, discordImageUrl }
                   : t;
               setLocalTracks((prev) => prev.map(patchTrack));
               setQueue((prev) => prev.map(patchTrack));

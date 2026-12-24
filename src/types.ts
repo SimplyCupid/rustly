@@ -23,6 +23,7 @@ export interface TrackItem {
   album: string;
   durationMs: number;
   imageUrl?: string | null;
+  discordImageUrl?: string | null;
   source: TrackSource;
   localStreamUrl?: string | null;
   accentColors: string[];
@@ -83,6 +84,7 @@ export interface DiscordPresencePayload {
   artist?: string | null;
   album?: string | null;
   imageUrl?: string | null;
+  lookupPublicArtwork?: boolean;
   durationMs: number;
   progressMs: number;
   isPlaying: boolean;
@@ -102,6 +104,7 @@ export interface GlassSettings {
   autoAdvance: boolean;
   discordEnabled: boolean;
   discordAppId: string;
+  discordLookupArtwork: boolean;
   discordButtonLabel: string;
   discordButtonUrl: string;
 }
@@ -118,6 +121,7 @@ export const DEFAULT_GLASS_SETTINGS: GlassSettings = {
   autoAdvance: true,
   discordEnabled: true,
   discordAppId: "1585742627410542774",
+  discordLookupArtwork: true,
   discordButtonLabel: "Download Rustly",
   discordButtonUrl: "https://github.com/SimplyCupid/rustly",
 };
