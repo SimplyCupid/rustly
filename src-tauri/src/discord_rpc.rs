@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,7 @@ struct RpcConnection {
     app_id: Option<String>,
     pipe_name: Option<String>,
     prefer_playing_type: bool,
+    last_track_key: Option<String>,
     #[cfg(windows)]
     stream: Option<std::fs::File>,
     #[cfg(unix)]
@@ -58,6 +60,7 @@ struct RpcConnection {
 pub struct DiscordRpcManager {
     inner: Arc<Mutex<RpcConnection>>,
     artwork_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    update_seq: Arc<AtomicU64>,
 }
 
 impl DiscordRpcManager {
@@ -65,11 +68,20 @@ impl DiscordRpcManager {
         Self::default()
     }
 
+    fn next_seq(&self) -> u64 {
+        self.update_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_stale_seq(&self, expected_seq: Option<u64>) -> bool {
+        expected_seq.is_some_and(|seq| self.update_seq.load(Ordering::SeqCst) != seq)
+    }
+
     pub async fn update_presence_with_http(
         &self,
         http: &reqwest::Client,
         mut req: DiscordPresencePayload,
     ) -> DiscordRpcStatus {
+        let seq = self.next_seq();
         let app_id_trimmed = req.app_id.trim();
         let has_valid_app_id =
             !app_id_trimmed.is_empty() && app_id_trimmed.chars().all(|c| c.is_ascii_digit());
@@ -91,7 +103,12 @@ impl DiscordRpcManager {
                     req.image_url = req.image_url.map(|u| u.trim().to_string());
                 } else if req.lookup_public_artwork {
                     if let Some(url) = self
-                        .resolve_artwork_url(http, &title, req.artist.as_deref())
+                        .resolve_artwork_url_for_seq(
+                            http,
+                            &title,
+                            req.artist.as_deref(),
+                            Some(seq),
+                        )
                         .await
                     {
                         req.image_url = Some(url);
@@ -100,8 +117,14 @@ impl DiscordRpcManager {
             }
         }
 
+        if self.is_stale_seq(Some(seq)) {
+            return DiscordRpcStatus::default();
+        }
+
         let manager = self.clone();
-        match tokio::task::spawn_blocking(move || manager.update_presence(req)).await {
+        match tokio::task::spawn_blocking(move || manager.update_presence_for_seq(req, Some(seq)))
+            .await
+        {
             Ok(status) => status,
             Err(err) => DiscordRpcStatus {
                 connected: false,
@@ -112,11 +135,23 @@ impl DiscordRpcManager {
         }
     }
 
+    #[cfg(test)]
     async fn resolve_artwork_url(
         &self,
         http: &reqwest::Client,
         title: &str,
         artist: Option<&str>,
+    ) -> Option<String> {
+        self.resolve_artwork_url_for_seq(http, title, artist, None)
+            .await
+    }
+
+    async fn resolve_artwork_url_for_seq(
+        &self,
+        http: &reqwest::Client,
+        title: &str,
+        artist: Option<&str>,
+        expected_seq: Option<u64>,
     ) -> Option<String> {
         let key = artwork_cache_key(title, artist);
         if let Ok(cache) = self.artwork_cache.lock() {
@@ -134,6 +169,9 @@ impl DiscordRpcManager {
         let mut completed_lookup = true;
 
         for term in terms {
+            if self.is_stale_seq(expected_seq) {
+                return None;
+            }
             match query_itunes_artwork(http, &term).await {
                 Ok(Some(url)) => {
                     found = Some(url);
@@ -160,8 +198,21 @@ impl DiscordRpcManager {
     }
 
     pub fn update_presence(&self, req: DiscordPresencePayload) -> DiscordRpcStatus {
+        let seq = self.next_seq();
+        self.update_presence_for_seq(req, Some(seq))
+    }
+
+    fn update_presence_for_seq(
+        &self,
+        req: DiscordPresencePayload,
+        expected_seq: Option<u64>,
+    ) -> DiscordRpcStatus {
+        if self.is_stale_seq(expected_seq) {
+            return DiscordRpcStatus::default();
+        }
+
         if !req.enabled {
-            self.clear_blocking();
+            self.clear_blocking_for_seq(expected_seq);
             return DiscordRpcStatus {
                 connected: false,
                 pipe_name: None,
@@ -172,7 +223,7 @@ impl DiscordRpcManager {
 
         let app_id = req.app_id.trim().to_string();
         if app_id.is_empty() {
-            self.clear_blocking();
+            self.clear_blocking_for_seq(expected_seq);
             return DiscordRpcStatus {
                 connected: false,
                 pipe_name: None,
@@ -202,13 +253,12 @@ impl DiscordRpcManager {
             .is_some_and(|t| !t.is_empty());
 
         if !has_track {
-            return self.send_clear_with_app_id(&app_id);
+            return self.send_clear_with_app_id(&app_id, expected_seq);
         }
 
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        if self.is_stale_seq(expected_seq) {
+            return DiscordRpcStatus::default();
+        }
 
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -222,6 +272,10 @@ impl DiscordRpcManager {
             }
         };
 
+        if self.is_stale_seq(expected_seq) {
+            return DiscordRpcStatus::default();
+        }
+
         if let Err(err) = ensure_connected(&mut guard, &app_id) {
             return DiscordRpcStatus {
                 connected: false,
@@ -230,6 +284,36 @@ impl DiscordRpcManager {
                 active_title: None,
             };
         }
+
+        let curr_key = build_track_key(&app_id, &req);
+        let track_changed = matches!(guard.last_track_key.as_deref(), Some(prev) if prev != curr_key);
+
+        if track_changed {
+            // Explicitly clear the previous activity so Discord Phoenix drops the cached card
+            // instead of retaining Song A when switching directly to Song B without pausing.
+            if send_set_activity(&mut guard, None).is_err() {
+                disconnect(&mut guard);
+                if let Err(conn_err) = ensure_connected(&mut guard, &app_id) {
+                    return DiscordRpcStatus {
+                        connected: false,
+                        pipe_name: None,
+                        last_error: Some(conn_err),
+                        active_title: None,
+                    };
+                }
+            } else {
+                guard.last_track_key = None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            if self.is_stale_seq(expected_seq) {
+                return DiscordRpcStatus::default();
+            }
+        }
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         let preferred_type = if guard.prefer_playing_type { 0 } else { 2 };
         let Some(activity) = build_activity_json(&req, preferred_type, now_secs) else {
@@ -242,17 +326,21 @@ impl DiscordRpcManager {
         };
 
         match send_set_activity(&mut guard, Some(activity)) {
-            Ok(()) => DiscordRpcStatus {
-                connected: true,
-                pipe_name: guard.pipe_name.clone(),
-                last_error: None,
-                active_title: req.title,
-            },
+            Ok(_) => {
+                guard.last_track_key = Some(curr_key);
+                DiscordRpcStatus {
+                    connected: true,
+                    pipe_name: guard.pipe_name.clone(),
+                    last_error: None,
+                    active_title: req.title,
+                }
+            }
             Err(err) if preferred_type == 2 && is_type_rejection(&err) => {
                 // Fallback to Playing (type 0) on older Discord local RPC validators that disallow type 2.
                 guard.prefer_playing_type = true;
                 if let Some(fallback_activity) = build_activity_json(&req, 0, now_secs) {
                     if let Err(retry_err) = send_set_activity(&mut guard, Some(fallback_activity)) {
+                        disconnect(&mut guard);
                         return DiscordRpcStatus {
                             connected: false,
                             pipe_name: None,
@@ -260,6 +348,7 @@ impl DiscordRpcManager {
                             active_title: None,
                         };
                     }
+                    guard.last_track_key = Some(curr_key);
                 }
                 DiscordRpcStatus {
                     connected: true,
@@ -289,25 +378,42 @@ impl DiscordRpcManager {
                     };
                 };
                 match send_set_activity(&mut guard, Some(retry_activity)) {
-                    Ok(()) => DiscordRpcStatus {
-                        connected: true,
-                        pipe_name: guard.pipe_name.clone(),
-                        last_error: None,
-                        active_title: req.title,
-                    },
-                    Err(retry_err) => DiscordRpcStatus {
-                        connected: false,
-                        pipe_name: None,
-                        last_error: Some(retry_err),
-                        active_title: None,
-                    },
+                    Ok(_) => {
+                        guard.last_track_key = Some(curr_key);
+                        DiscordRpcStatus {
+                            connected: true,
+                            pipe_name: guard.pipe_name.clone(),
+                            last_error: None,
+                            active_title: req.title,
+                        }
+                    }
+                    Err(retry_err) => {
+                        disconnect(&mut guard);
+                        DiscordRpcStatus {
+                            connected: false,
+                            pipe_name: None,
+                            last_error: Some(retry_err),
+                            active_title: None,
+                        }
+                    }
                 }
             }
         }
     }
 
     pub fn clear_blocking(&self) {
+        let seq = self.next_seq();
+        self.clear_blocking_for_seq(Some(seq));
+    }
+
+    fn clear_blocking_for_seq(&self, expected_seq: Option<u64>) {
+        if self.is_stale_seq(expected_seq) {
+            return;
+        }
         if let Ok(mut guard) = self.inner.lock() {
+            if self.is_stale_seq(expected_seq) {
+                return;
+            }
             if guard.stream.is_some() {
                 let _ = send_set_activity(&mut guard, None);
             }
@@ -315,7 +421,14 @@ impl DiscordRpcManager {
         }
     }
 
-    fn send_clear_with_app_id(&self, app_id: &str) -> DiscordRpcStatus {
+    fn send_clear_with_app_id(
+        &self,
+        app_id: &str,
+        expected_seq: Option<u64>,
+    ) -> DiscordRpcStatus {
+        if self.is_stale_seq(expected_seq) {
+            return DiscordRpcStatus::default();
+        }
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -328,6 +441,10 @@ impl DiscordRpcManager {
             }
         };
 
+        if self.is_stale_seq(expected_seq) {
+            return DiscordRpcStatus::default();
+        }
+
         if let Err(err) = ensure_connected(&mut guard, app_id) {
             return DiscordRpcStatus {
                 connected: false,
@@ -338,12 +455,15 @@ impl DiscordRpcManager {
         }
 
         match send_set_activity(&mut guard, None) {
-            Ok(()) => DiscordRpcStatus {
-                connected: true,
-                pipe_name: guard.pipe_name.clone(),
-                last_error: None,
-                active_title: None,
-            },
+            Ok(_) => {
+                guard.last_track_key = None;
+                DiscordRpcStatus {
+                    connected: true,
+                    pipe_name: guard.pipe_name.clone(),
+                    last_error: None,
+                    active_title: None,
+                }
+            }
             Err(err) => {
                 disconnect(&mut guard);
                 DiscordRpcStatus {
@@ -546,6 +666,22 @@ async fn query_itunes_artwork(http: &reqwest::Client, term: &str) -> Result<Opti
     Ok(parse_itunes_artwork_url(&body))
 }
 
+fn build_track_key(app_id: &str, req: &DiscordPresencePayload) -> String {
+    let norm_text = |opt: Option<&str>| opt.map(str::trim).unwrap_or("").to_lowercase();
+    let image_key = match req.image_url.as_deref().map(str::trim) {
+        Some(url) if is_valid_https_image_url(url) => url,
+        _ => DEFAULT_FALLBACK_IMAGE_URL,
+    };
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        app_id.trim(),
+        norm_text(req.title.as_deref()),
+        norm_text(req.artist.as_deref()),
+        norm_text(req.album.as_deref()),
+        image_key
+    )
+}
+
 fn is_type_rejection(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("type") && (lower.contains("not allowed") || lower.contains("invalid"))
@@ -555,13 +691,24 @@ fn disconnect(conn: &mut RpcConnection) {
     conn.stream = None;
     conn.app_id = None;
     conn.pipe_name = None;
+    conn.last_track_key = None;
+}
+
+enum HandshakeError {
+    Rejected(String),
+    Io(String),
 }
 
 fn ensure_connected(conn: &mut RpcConnection, app_id: &str) -> Result<(), String> {
-    if conn.stream.is_some() && conn.app_id.as_deref() == Some(app_id) {
-        return Ok(());
+    if conn.stream.is_some() {
+        if conn.app_id.as_deref() == Some(app_id) {
+            return Ok(());
+        }
+        let _ = send_set_activity(conn, None);
     }
     disconnect(conn);
+
+    let mut last_io_err: Option<String> = None;
 
     for idx in 0..10 {
         let path = ipc_pipe_path(idx);
@@ -576,43 +723,55 @@ fn ensure_connected(conn: &mut RpcConnection, app_id: &str) -> Result<(), String
         let payload = serde_json::to_vec(&handshake)
             .map_err(|e| format!("Failed to serialize Discord handshake: {e}"))?;
         let frame = encode_frame(0, &payload);
-        if stream.write_all(&frame).is_err() {
+        if let Err(e) = stream.write_all(&frame) {
+            last_io_err = Some(format!("Failed writing Discord handshake to {path}: {e}"));
             continue;
         }
         let _ = stream.flush();
 
-        match read_ipc_response(&mut stream) {
-            Ok((op, body)) => {
-                if let Some(err_msg) = extract_discord_error(op, &body) {
-                    return Err(err_msg);
-                }
+        match read_handshake_response(&mut stream) {
+            Ok(()) => {
                 conn.stream = Some(stream);
                 conn.app_id = Some(app_id.to_string());
                 conn.pipe_name = Some(path);
+                conn.last_track_key = None;
                 return Ok(());
             }
-            Err(e) => {
-                return Err(format!("Discord rejected handshake: {e}"));
+            Err(HandshakeError::Rejected(msg)) => {
+                return Err(msg);
+            }
+            Err(HandshakeError::Io(msg)) => {
+                last_io_err = Some(msg);
+                continue;
             }
         }
     }
 
-    Err("Discord desktop client was not detected on local IPC (discord-ipc-0..9).".to_string())
+    Err(last_io_err.unwrap_or_else(|| {
+        "Discord desktop client was not detected on local IPC (discord-ipc-0..9).".to_string()
+    }))
 }
 
-fn send_set_activity(conn: &mut RpcConnection, activity: Option<Value>) -> Result<(), String> {
+fn send_set_activity(conn: &mut RpcConnection, activity: Option<Value>) -> Result<Value, String> {
     let stream = conn
         .stream
         .as_mut()
         .ok_or_else(|| "Discord IPC connection is not open.".to_string())?;
+    send_set_activity_on_stream(stream, activity)
+}
 
+fn send_set_activity_on_stream<S: Read + Write>(
+    stream: &mut S,
+    activity: Option<Value>,
+) -> Result<Value, String> {
+    let nonce = Uuid::new_v4().to_string();
     let packet = json!({
         "cmd": "SET_ACTIVITY",
         "args": {
             "pid": std::process::id(),
             "activity": activity,
         },
-        "nonce": Uuid::new_v4().to_string(),
+        "nonce": nonce,
     });
     let payload =
         serde_json::to_vec(&packet).map_err(|e| format!("Failed to serialize activity: {e}"))?;
@@ -623,14 +782,11 @@ fn send_set_activity(conn: &mut RpcConnection, activity: Option<Value>) -> Resul
         .map_err(|e| format!("Failed writing to Discord IPC pipe: {e}"))?;
     let _ = stream.flush();
 
-    let (op, body) = read_ipc_response(stream)?;
-    if let Some(err_msg) = extract_discord_error(op, &body) {
-        return Err(err_msg);
-    }
-    Ok(())
+    let (_op, body) = read_command_response(stream, &nonce)?;
+    Ok(body)
 }
 
-fn read_ipc_response<R: Read>(reader: &mut R) -> Result<(u32, Value), String> {
+fn read_ipc_raw<R: Read>(reader: &mut R) -> Result<(u32, Vec<u8>), String> {
     let mut header = [0u8; 8];
     reader
         .read_exact(&mut header)
@@ -643,9 +799,97 @@ fn read_ipc_response<R: Read>(reader: &mut R) -> Result<(u32, Value), String> {
     reader
         .read_exact(&mut buf)
         .map_err(|e| format!("Discord IPC payload read error: {e}"))?;
+    Ok((opcode, buf))
+}
+
+#[cfg(test)]
+fn read_ipc_response<R: Read>(reader: &mut R) -> Result<(u32, Value), String> {
+    let (opcode, buf) = read_ipc_raw(reader)?;
     let body: Value =
         serde_json::from_slice(&buf).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&buf) }));
     Ok((opcode, body))
+}
+
+fn read_handshake_response<S: Read + Write>(stream: &mut S) -> Result<(), HandshakeError> {
+    for _ in 0..32 {
+        let (opcode, raw_buf) = read_ipc_raw(stream).map_err(HandshakeError::Io)?;
+        if opcode == 3 {
+            stream
+                .write_all(&encode_frame(4, &raw_buf))
+                .map_err(|e| HandshakeError::Io(format!("Failed writing Discord IPC pong: {e}")))?;
+            let _ = stream.flush();
+            continue;
+        }
+        if opcode == 4 {
+            continue;
+        }
+        let body: Value = serde_json::from_slice(&raw_buf)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw_buf) }));
+        if let Some(err_msg) = extract_discord_error(opcode, &body) {
+            return Err(HandshakeError::Rejected(err_msg));
+        }
+        return Ok(());
+    }
+    Err(HandshakeError::Io(
+        "Discord IPC exceeded frame limit during handshake.".to_string(),
+    ))
+}
+
+fn read_command_response<S: Read + Write>(
+    stream: &mut S,
+    expected_nonce: &str,
+) -> Result<(u32, Value), String> {
+    for _ in 0..32 {
+        let (opcode, raw_buf) = read_ipc_raw(stream)?;
+        if opcode == 3 {
+            stream
+                .write_all(&encode_frame(4, &raw_buf))
+                .map_err(|e| format!("Failed writing Discord IPC pong: {e}"))?;
+            let _ = stream.flush();
+            continue;
+        }
+        if opcode == 4 {
+            continue;
+        }
+        let body: Value = serde_json::from_slice(&raw_buf)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw_buf) }));
+        if opcode == 2 {
+            let msg = extract_discord_error(opcode, &body)
+                .unwrap_or_else(|| "Discord closed the IPC connection.".to_string());
+            return Err(msg);
+        }
+
+        let nonce = body.get("nonce").and_then(Value::as_str);
+        let cmd = body.get("cmd").and_then(Value::as_str);
+        let evt = body.get("evt").and_then(Value::as_str);
+
+        if nonce == Some(expected_nonce) {
+            if let Some(err_msg) = extract_discord_error(opcode, &body) {
+                return Err(err_msg);
+            }
+            return Ok((opcode, body));
+        }
+
+        // Skip unsolicited DISPATCH frames and stale responses from older nonces so the pipe stays aligned.
+        if cmd == Some("DISPATCH") || (nonce.is_some() && nonce != Some(expected_nonce)) {
+            continue;
+        }
+
+        if evt == Some("ERROR") && nonce.is_none() {
+            if let Some(err_msg) = extract_discord_error(opcode, &body) {
+                return Err(err_msg);
+            }
+        }
+
+        if cmd == Some("SET_ACTIVITY") {
+            if let Some(err_msg) = extract_discord_error(opcode, &body) {
+                return Err(err_msg);
+            }
+            return Ok((opcode, body));
+        }
+    }
+
+    Err("Discord IPC exceeded unsolicited frame limit while awaiting command response.".to_string())
 }
 
 fn extract_discord_error(opcode: u32, body: &Value) -> Option<String> {
@@ -1006,11 +1250,12 @@ mod tests {
             .unwrap();
         let manager = DiscordRpcManager::new();
 
+        let t0 = std::time::Instant::now();
         let looked_up = manager
             .resolve_artwork_url(&http, "Midnight City", Some("M83"))
             .await
             .expect("Expected live iTunes Search API to return artwork for M83 - Midnight City");
-        println!("LIVE_ITUNES_ARTWORK_URL: {looked_up}");
+        println!("LIVE_ITUNES_ARTWORK_URL ({:?}): {looked_up}", t0.elapsed());
         assert!(looked_up.starts_with("https://"));
         assert!(looked_up.contains("600x600bb"));
         assert!(looked_up.len() <= 256);
@@ -1030,10 +1275,11 @@ mod tests {
             button_url: Some("https://github.com/SimplyCupid/rustly".to_string()),
         };
 
+        let t1 = std::time::Instant::now();
         let status = manager
             .update_presence_with_http(&http, local_track_payload)
             .await;
-        println!("LIVE_LOCAL_ITUNES_RPC_STATUS: {:?}", status);
+        println!("LIVE_LOCAL_ITUNES_RPC_STATUS ({:?}): {:?}", t1.elapsed(), status);
         assert!(status.connected, "Expected connected=true, got {:?}", status);
         assert!(status.last_error.is_none(), "Expected no error, got {:?}", status.last_error);
 
@@ -1043,5 +1289,279 @@ mod tests {
         assert!(cached.as_deref().is_some_and(|u| u.starts_with("https://") && u.contains("600x600bb")));
 
         manager.clear_blocking();
+    }
+
+    #[test]
+    fn skips_stale_sequence_updates_and_resets_last_track_key_on_clear() {
+        let manager = DiscordRpcManager::new();
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.last_track_key = Some("1585742627410542774\x1fvision\x1fa\x1fb\x1fhttps://example.com/a.jpg".to_string());
+            guard.app_id = Some("1585742627410542774".to_string());
+            guard.pipe_name = Some("mock-pipe".to_string());
+        }
+
+        let stale_seq = manager.next_seq();
+        // Simulate a newer update or clear advancing the generation counter.
+        manager.clear_blocking();
+        assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+        assert!(manager.inner.lock().unwrap().app_id.is_none());
+        assert!(manager.inner.lock().unwrap().pipe_name.is_none());
+        assert!(manager.is_stale_seq(Some(stale_seq)));
+
+        let stale_status = manager.update_presence_for_seq(sample_payload(), Some(stale_seq));
+        assert!(!stale_status.connected);
+        assert!(stale_status.active_title.is_none());
+        assert!(stale_status.last_error.is_none());
+        assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn async_stale_http_update_never_overwrites_newer_sequence() {
+        let manager = DiscordRpcManager::new();
+        let http = reqwest::Client::new();
+
+        let seq1 = manager.next_seq();
+        let seq2 = manager.next_seq();
+        assert!(manager.is_stale_seq(Some(seq1)));
+        assert!(!manager.is_stale_seq(Some(seq2)));
+
+        // Even when update_presence_with_http runs, any older seq checked post-await is skipped.
+        let skipped = manager.update_presence_for_seq(sample_payload(), Some(seq1));
+        assert!(!skipped.connected);
+        assert!(skipped.active_title.is_none());
+        assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+
+        // Calling update_presence_with_http with disabled payload supersedes seq2 cleanly.
+        let mut disable_req = sample_payload();
+        disable_req.enabled = false;
+        let disabled_status = manager.update_presence_with_http(&http, disable_req).await;
+        assert!(!disabled_status.connected);
+        assert!(disabled_status.active_title.is_none());
+        assert!(manager.is_stale_seq(Some(seq2)));
+    }
+
+    #[test]
+    fn build_track_key_normalizes_fields_and_distinguishes_tracks_and_art() {
+        let mut vision = sample_payload();
+        vision.title = Some("  Vision ".to_string());
+        vision.artist = Some(" Artist A ".to_string());
+        vision.album = Some(" Album A ".to_string());
+
+        let mut vision_same = sample_payload();
+        vision_same.title = Some("vision".to_string());
+        vision_same.artist = Some("artist a".to_string());
+        vision_same.album = Some("album a".to_string());
+
+        assert_eq!(
+            build_track_key("1585742627410542774", &vision),
+            build_track_key(" 1585742627410542774 ", &vision_same)
+        );
+
+        let mut goodbye = vision.clone();
+        goodbye.title = Some("Goodbye".to_string());
+        assert_ne!(
+            build_track_key("1585742627410542774", &vision),
+            build_track_key("1585742627410542774", &goodbye)
+        );
+
+        let mut vision_other_art = vision.clone();
+        vision_other_art.image_url = Some("https://example.com/other.jpg".to_string());
+        assert_ne!(
+            build_track_key("1585742627410542774", &vision),
+            build_track_key("1585742627410542774", &vision_other_art)
+        );
+    }
+
+    #[test]
+    fn read_command_response_skips_unsolicited_dispatch_and_handles_ping() {
+        struct MockIpcStream {
+            read_buf: std::io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+        }
+
+        impl Read for MockIpcStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_buf.read(buf)
+            }
+        }
+
+        impl Write for MockIpcStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&encode_frame(
+            1,
+            &serde_json::to_vec(&json!({ "cmd": "DISPATCH", "evt": "ACTIVITY_JOIN", "nonce": null }))
+                .unwrap(),
+        ));
+        let ping_payload = br#"{"ping":42}"#;
+        raw.extend_from_slice(&encode_frame(3, ping_payload));
+        raw.extend_from_slice(&encode_frame(
+            1,
+            &serde_json::to_vec(&json!({ "cmd": "SET_ACTIVITY", "data": null, "evt": null, "nonce": "stale-nonce" }))
+                .unwrap(),
+        ));
+        raw.extend_from_slice(&encode_frame(
+            1,
+            &serde_json::to_vec(&json!({
+                "cmd": "SET_ACTIVITY",
+                "data": { "details": "Goodbye", "type": 2 },
+                "evt": null,
+                "nonce": "expected-nonce"
+            }))
+            .unwrap(),
+        ));
+
+        let mut stream = MockIpcStream {
+            read_buf: std::io::Cursor::new(raw),
+            written: Vec::new(),
+        };
+
+        let (op, body) = read_command_response(&mut stream, "expected-nonce").unwrap();
+        assert_eq!(op, 1);
+        assert_eq!(body["data"]["details"], "Goodbye");
+
+        let pong_header: [u8; 8] = stream.written[..8].try_into().unwrap();
+        let (pong_op, pong_len) = decode_frame_header(&pong_header);
+        assert_eq!(pong_op, 4);
+        assert_eq!(pong_len as usize, ping_payload.len());
+        assert_eq!(&stream.written[8..], ping_payload);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_track_switch_updates_without_pause() {
+        let app_id = "1585742627410542774";
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let manager = DiscordRpcManager::new();
+
+        let vision_payload = DiscordPresencePayload {
+            enabled: true,
+            app_id: app_id.to_string(),
+            title: Some("Vision".to_string()),
+            artist: Some("Local Artist".to_string()),
+            album: Some("Local Folder".to_string()),
+            image_url: None,
+            lookup_public_artwork: true,
+            duration_ms: 210_000,
+            progress_ms: 25_000,
+            is_playing: true,
+            button_label: Some("Download Rustly".to_string()),
+            button_url: Some("https://github.com/SimplyCupid/rustly".to_string()),
+        };
+
+        let status_a = manager
+            .update_presence_with_http(&http, vision_payload.clone())
+            .await;
+        println!("LIVE_SWITCH_SONG_A_STATUS: {:?}", status_a);
+        assert!(status_a.connected, "Expected connected=true for Vision: {:?}", status_a);
+        assert!(status_a.last_error.is_none());
+        assert_eq!(status_a.active_title.as_deref(), Some("Vision"));
+        let key_a = manager
+            .inner
+            .lock()
+            .unwrap()
+            .last_track_key
+            .clone()
+            .expect("Expected last_track_key for Vision");
+        assert!(key_a.contains("vision"));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Switch directly from playing "Vision" to playing "Goodbye" without pausing.
+        let goodbye_payload = DiscordPresencePayload {
+            enabled: true,
+            app_id: app_id.to_string(),
+            title: Some("Goodbye".to_string()),
+            artist: Some("Local Artist".to_string()),
+            album: Some("Local Folder".to_string()),
+            image_url: None,
+            lookup_public_artwork: true,
+            duration_ms: 195_000,
+            progress_ms: 0,
+            is_playing: true,
+            button_label: Some("Download Rustly".to_string()),
+            button_url: Some("https://github.com/SimplyCupid/rustly".to_string()),
+        };
+
+        let stale_seq_before_switch = manager.update_seq.load(Ordering::SeqCst);
+        let status_b = manager
+            .update_presence_with_http(&http, goodbye_payload.clone())
+            .await;
+        println!("LIVE_SWITCH_SONG_B_STATUS: {:?}", status_b);
+        assert!(status_b.connected, "Expected connected=true for Goodbye: {:?}", status_b);
+        assert!(status_b.last_error.is_none());
+        assert_eq!(status_b.active_title.as_deref(), Some("Goodbye"));
+
+        let key_b = manager
+            .inner
+            .lock()
+            .unwrap()
+            .last_track_key
+            .clone()
+            .expect("Expected last_track_key for Goodbye");
+        assert!(key_b.contains("goodbye"));
+        assert_ne!(key_a, key_b);
+
+        // Verify stale Vision sequence cannot overwrite Goodbye.
+        let stale_overwrite =
+            manager.update_presence_for_seq(vision_payload, Some(stale_seq_before_switch));
+        assert!(!stale_overwrite.connected);
+        assert_eq!(
+            manager.inner.lock().unwrap().last_track_key.as_deref(),
+            Some(key_b.as_str())
+        );
+
+        manager.clear_blocking();
+        assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+
+        // Also probe the raw discord-ipc-0 pipe to verify explicit clear + re-set echoes Goodbye cleanly.
+        let path = ipc_pipe_path(0);
+        let mut stream = open_ipc_pipe(&path).expect("Expected Discord IPC pipe 0 to be open");
+        let handshake = serde_json::to_vec(&json!({ "v": 1, "client_id": app_id })).unwrap();
+        stream.write_all(&encode_frame(0, &handshake)).unwrap();
+        stream.flush().unwrap();
+        read_handshake_response(&mut stream).unwrap_or_else(|e| match e {
+            HandshakeError::Rejected(m) | HandshakeError::Io(m) => panic!("Handshake failed: {m}"),
+        });
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let raw_a = build_activity_json(
+            &DiscordPresencePayload {
+                title: Some("Vision".to_string()),
+                ..goodbye_payload.clone()
+            },
+            2,
+            now_secs,
+        )
+        .unwrap();
+        let resp_a = send_set_activity_on_stream(&mut stream, Some(raw_a)).unwrap();
+        assert_eq!(resp_a["data"]["details"], "Vision");
+
+        let resp_clr = send_set_activity_on_stream(&mut stream, None).unwrap();
+        assert!(resp_clr["data"].is_null());
+        std::thread::sleep(Duration::from_millis(50));
+
+        let raw_b = build_activity_json(&goodbye_payload, 2, now_secs).unwrap();
+        let resp_b = send_set_activity_on_stream(&mut stream, Some(raw_b)).unwrap();
+        println!("LIVE_RAW_SWITCH_GOODBYE_RESP: {resp_b}");
+        assert_eq!(resp_b["data"]["details"], "Goodbye");
+        assert_eq!(resp_b["data"]["type"], 2);
+
+        let _ = send_set_activity_on_stream(&mut stream, None);
     }
 }
