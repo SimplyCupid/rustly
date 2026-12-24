@@ -1,5 +1,6 @@
-import { FolderOpen, LogOut, RotateCcw, Sliders, Trash2, Volume2 } from "lucide-react";
-import { DEFAULT_GLASS_SETTINGS, GlassSettings, SessionStatus } from "../types";
+import { ExternalLink, FolderOpen, LogOut, Radio, RotateCcw, Sliders, Trash2, Volume2 } from "lucide-react";
+import { DEFAULT_GLASS_SETTINGS, DiscordRpcStatus, GlassSettings, SessionStatus } from "../types";
+import { backend } from "../api/tauri";
 import { ShieldIcon } from "./ShieldIcon";
 
 interface SettingsViewProps {
@@ -8,6 +9,7 @@ interface SettingsViewProps {
   localFolder: string | null;
   localTrackCount: number;
   session: SessionStatus;
+  discordStatus: DiscordRpcStatus;
   onUpdateSettings: (patch: Partial<GlassSettings>) => void;
   onResetSettings: () => void;
   onVolumeChange: (pct: number) => void;
@@ -16,6 +18,7 @@ interface SettingsViewProps {
   onClearLocalTracks: () => void;
   onOpenConnect: () => void;
   onWipeSession: () => void;
+  onTestDiscordPresence: () => void;
 }
 
 const ACCENT_PRESETS = [
@@ -33,6 +36,7 @@ export function SettingsView({
   localFolder,
   localTrackCount,
   session,
+  discordStatus,
   onUpdateSettings,
   onResetSettings,
   onVolumeChange,
@@ -41,6 +45,7 @@ export function SettingsView({
   onClearLocalTracks,
   onOpenConnect,
   onWipeSession,
+  onTestDiscordPresence,
 }: SettingsViewProps) {
   return (
     <section style={{ display: "flex", flexDirection: "column", gap: 20 }}>
@@ -330,6 +335,98 @@ export function SettingsView({
                 <span>Connect Spotify API</span>
               </button>
             )}
+          </div>
+        </div>
+
+        <div className="glass-surface settings-card" style={{ gridColumn: "1 / -1" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <h2 className="settings-heading" style={{ display: "flex", alignItems: "center", gap: 8, margin: 0 }}>
+              <Radio size={17} color={settings.accentColor} />
+              <span>Discord Rich Presence</span>
+            </h2>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Enable Discord Rich Presence"
+              aria-checked={settings.discordEnabled}
+              className={`glass-switch ${settings.discordEnabled ? "on" : ""}`}
+              onClick={() => onUpdateSettings({ discordEnabled: !settings.discordEnabled })}
+            >
+              <span className="glass-switch-thumb" />
+            </button>
+          </div>
+
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {discordStatus.connected
+              ? `Connected to Discord (${discordStatus.pipeName ?? "discord-ipc"})${discordStatus.activeTitle ? ` — showing "${discordStatus.activeTitle}"` : ""}.`
+              : discordStatus.lastError ??
+                "Paste your Discord Application ID below to broadcast your current song, cover art, timer, and Download button on Discord."}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+            <label className="setting-row">
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Discord Application ID (held in RAM)
+              </span>
+              <input
+                type="text"
+                className="glass-input"
+                placeholder="Paste numeric Discord App ID"
+                value={settings.discordAppId}
+                onChange={(e) => onUpdateSettings({ discordAppId: e.target.value })}
+              />
+            </label>
+
+            <label className="setting-row">
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Rich Presence Button Label
+              </span>
+              <input
+                type="text"
+                className="glass-input"
+                maxLength={32}
+                placeholder="Download Rustly"
+                value={settings.discordButtonLabel}
+                onChange={(e) => onUpdateSettings({ discordButtonLabel: e.target.value })}
+              />
+            </label>
+
+            <label className="setting-row">
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Button URL
+              </span>
+              <input
+                type="url"
+                className="glass-input"
+                placeholder="https://github.com/SimplyCupid/rustly"
+                value={settings.discordButtonUrl}
+                onChange={(e) => onUpdateSettings({ discordButtonUrl: e.target.value })}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+            <button
+              type="button"
+              className="glass-pill"
+              style={{ padding: "8px 14px", fontSize: 12.5 }}
+              onClick={() => void backend.openExternalUrl("https://discord.com/developers/applications")}
+            >
+              <ExternalLink size={14} color={settings.accentColor} />
+              <span>Open Discord Developer Portal</span>
+            </button>
+            <button
+              type="button"
+              className="glass-pill"
+              style={{ padding: "8px 14px", fontSize: 12.5 }}
+              onClick={onTestDiscordPresence}
+            >
+              <Radio size={14} />
+              <span>Test Discord Presence</span>
+            </button>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              Spotify cover art appears automatically; local tracks show the Rustly logo. Note: Discord displays custom buttons only to other users viewing your profile.
+            </span>
           </div>
         </div>
       </div>
