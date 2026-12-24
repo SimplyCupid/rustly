@@ -10,6 +10,8 @@ interface SettingsViewProps {
   localTrackCount: number;
   session: SessionStatus;
   discordStatus: DiscordRpcStatus;
+  configPath?: string | null;
+  onOpenConfigFolder?: () => void;
   onUpdateSettings: (patch: Partial<GlassSettings>) => void;
   onResetSettings: () => void;
   onVolumeChange: (pct: number) => void;
@@ -37,6 +39,8 @@ export function SettingsView({
   localTrackCount,
   session,
   discordStatus,
+  configPath,
+  onOpenConfigFolder,
   onUpdateSettings,
   onResetSettings,
   onVolumeChange,
@@ -310,10 +314,15 @@ export function SettingsView({
           </h2>
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
             {session.connected
-              ? `Connected in RAM as ${session.user?.displayName ?? "Spotify User"} (${session.clientIdHint ?? ""}). Nothing is written to disk.`
-              : "All settings and login sessions stay strictly in memory—zero telemetry and zero credentials written to disk."}
+              ? `Connected in RAM as ${session.user?.displayName ?? "Spotify User"} (${session.clientIdHint ?? ""}). Spotify OAuth tokens and playlists stay strictly in memory; only UI appearance and player preferences are saved locally in config/settings.json.`
+              : "Spotify OAuth tokens, sessions, and playlists stay strictly in RAM—zero credentials or telemetry are written to disk. UI appearance and preferences are saved locally in config/settings.json."}
           </div>
-          <div style={{ display: "flex", gap: 10 }}>
+          {configPath && (
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
+              Config file: {configPath}
+            </div>
+          )}
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
             {session.connected ? (
               <button
                 type="button"
@@ -333,6 +342,17 @@ export function SettingsView({
               >
                 <ShieldIcon size={14} color={settings.accentColor} />
                 <span>Connect Spotify API</span>
+              </button>
+            )}
+            {onOpenConfigFolder && (
+              <button
+                type="button"
+                className="glass-pill"
+                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                onClick={onOpenConfigFolder}
+              >
+                <FolderOpen size={14} />
+                <span>Open Config Folder</span>
               </button>
             )}
           </div>
@@ -366,7 +386,7 @@ export function SettingsView({
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
             <label className="setting-row">
               <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                Discord Application ID (held in RAM)
+                Discord Application ID
               </span>
               <input
                 type="text"
