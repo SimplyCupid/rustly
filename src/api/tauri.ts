@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  DiscordPresencePayload,
+  DiscordRpcStatus,
   LocalLibraryPayload,
   PlaybackDevice,
   PlaybackState,
@@ -220,5 +223,30 @@ export const backend = {
   loadImageDataUrl: async (imagePath: string): Promise<string> => {
     assertTauri();
     return invoke<string>("load_image_data_url", { imagePath });
+  },
+
+  updateDiscordPresence: async (payload: DiscordPresencePayload): Promise<DiscordRpcStatus> => {
+    if (!isTauriRuntime()) {
+      return {
+        connected: false,
+        pipeName: null,
+        lastError: "Requires desktop runtime.",
+        activeTitle: null,
+      };
+    }
+    return invoke<DiscordRpcStatus>("update_discord_presence", { payload });
+  },
+
+  clearDiscordPresence: async (): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("clear_discord_presence");
+  },
+
+  openExternalUrl: async (url: string): Promise<void> => {
+    if (isTauriRuntime()) {
+      await openUrl(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
   },
 };
