@@ -14,5 +14,6 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local user preferences
+# Local user preferences and uploaded music library
 config/
+music/

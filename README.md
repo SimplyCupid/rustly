@@ -23,7 +23,7 @@ A lightweight desktop audio player engineered in **Rust**, **Tauri v2**, **React
 
 ## Features
 
-- **Local Audio Library:** Upload individual tracks with custom titles, artist names, and cover art, or scan a local music folder (MP3, FLAC, WAV, M4A, OGG, Opus, AAC) streamed directly over an in-process localhost HTTP range server.
+- **Local Audio Library:** Upload individual tracks with custom titles, artist names, and cover art—saved inside the portable `music/` folder (`library.json` + `covers/`) and automatically reloaded on every startup—or scan any local music folder (MP3, FLAC, WAV, M4A, OGG, Opus, AAC) streamed directly over an in-process localhost HTTP range server.
 - **Spotify Web API (RAM-Only):** Connect using your own Spotify Developer Client ID via OAuth 2.0 PKCE (`http://127.0.0.1:43821/callback`). All tokens and profile state stay strictly in Rust memory (`0` bytes saved to disk).
 - **Live Glass Customization & Local Config:** Starts opaque (`0%` Window Transparency default) with live adjustments for transparency (`0%`–`85%`), Menu Glass Opacity, Glass Blur Intensity, Ambient Mesh Glow, Corner Roundness (`21px` default), Accent Color, volume, live FFT Spectrum Visualizer, and Discord Rich Presence settings in the **Settings** tab—saved locally in `config/settings.json` while Spotify OAuth tokens and playlists remain strictly in RAM.
 
