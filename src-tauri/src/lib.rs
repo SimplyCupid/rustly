@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod discord_rpc;
 pub mod local_audio;
 pub mod models;
 pub mod spotify;
@@ -12,6 +13,7 @@ use crate::auth::{
     build_authorize_url, generate_pkce_pair, listen_for_callback, InMemoryAuth,
     DEFAULT_REDIRECT_PORT,
 };
+use crate::discord_rpc::{DiscordPresencePayload, DiscordRpcManager, DiscordRpcStatus};
 use crate::local_audio::{read_image_data_url, LocalMediaServer};
 use crate::models::{
     AppError, LocalLibraryPayload, PlaybackDevice, PlaybackState, PlaylistItem, SearchResults,
@@ -23,6 +25,7 @@ pub struct AppState {
     pub auth: InMemoryAuth,
     pub spotify: SpotifyClient,
     pub local_media: LocalMediaServer,
+    pub discord: DiscordRpcManager,
 }
 
 #[tauri::command]
@@ -228,6 +231,25 @@ fn get_default_music_dir(app: AppHandle) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+async fn update_discord_presence(
+    state: State<'_, AppState>,
+    payload: DiscordPresencePayload,
+) -> Result<DiscordRpcStatus, AppError> {
+    let discord = state.discord.clone();
+    tokio::task::spawn_blocking(move || discord.update_presence(payload))
+        .await
+        .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
+}
+
+#[tauri::command]
+async fn clear_discord_presence(state: State<'_, AppState>) -> Result<(), AppError> {
+    let discord = state.discord.clone();
+    tokio::task::spawn_blocking(move || discord.clear_blocking())
+        .await
+        .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -242,14 +264,19 @@ pub fn run() {
             let spotify = SpotifyClient::new(http, auth.clone());
             let local_media = tauri::async_runtime::block_on(LocalMediaServer::start())
                 .expect("Local media streaming server failed to bind");
+            let discord = DiscordRpcManager::new();
 
             app.manage(AppState {
                 auth,
                 spotify,
                 local_media,
+                discord,
             });
 
             if let Some(window) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    let _ = window.set_icon(icon);
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let _ = window_vibrancy::apply_vibrancy(
@@ -264,6 +291,14 @@ pub fn run() {
             }
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let discord = window.state::<AppState>().discord.clone();
+                std::thread::spawn(move || {
+                    discord.clear_blocking();
+                });
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_session_status,
@@ -291,6 +326,8 @@ pub fn run() {
             register_local_song,
             load_image_data_url,
             get_default_music_dir,
+            update_discord_presence,
+            clear_discord_presence,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rustly");
