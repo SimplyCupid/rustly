@@ -91,6 +91,10 @@ export default function App() {
   const queueRef = useRef<TrackItem[]>(queue);
   const shuffleRef = useRef(shuffle);
   const repeatRef = useRef(repeatMode);
+  const progressRef = useRef(progressMs);
+  const playRequestSeqRef = useRef(0);
+  const discordRequestSeqRef = useRef(0);
+  const spotifySkipPollTimerRef = useRef<number | null>(null);
 
   const autoAdvanceRef = useRef(settings.autoAdvance);
 
@@ -99,6 +103,72 @@ export default function App() {
   shuffleRef.current = shuffle;
   repeatRef.current = repeatMode;
   autoAdvanceRef.current = settings.autoAdvance;
+
+  const clearSpotifySkipPoll = useCallback(() => {
+    if (spotifySkipPollTimerRef.current !== null) {
+      window.clearTimeout(spotifySkipPollTimerRef.current);
+      spotifySkipPollTimerRef.current = null;
+    }
+  }, []);
+
+  const applySpotifyTrackUpdate = useCallback(
+    (pb: {
+      isPlaying: boolean;
+      progressMs: number;
+      currentTrack?: TrackItem | null;
+    }) => {
+      progressRef.current = pb.progressMs;
+      setIsPlaying(pb.isPlaying);
+      setProgressMs(pb.progressMs);
+      if (pb.currentTrack) {
+        const nextTrack = pb.currentTrack;
+        setCurrentTrack((prev) =>
+          prev &&
+          prev.id === nextTrack.id &&
+          prev.uri === nextTrack.uri &&
+          prev.title === nextTrack.title &&
+          prev.artist === nextTrack.artist &&
+          prev.album === nextTrack.album &&
+          prev.imageUrl === nextTrack.imageUrl &&
+          prev.durationMs === nextTrack.durationMs
+            ? prev
+            : nextTrack
+        );
+        setDurationMs(nextTrack.durationMs);
+      }
+    },
+    []
+  );
+
+  const scheduleSpotifySkipRefresh = useCallback(
+    (expectedPrevId?: string) => {
+      clearSpotifySkipPoll();
+      const pollOnce = async (attempt: number) => {
+        try {
+          const pb = await backend.getPlaybackState();
+          if (!pb || currentTrackRef.current?.source !== "spotify") return;
+          applySpotifyTrackUpdate(pb);
+          if (
+            attempt === 0 &&
+            expectedPrevId &&
+            pb.currentTrack?.id === expectedPrevId
+          ) {
+            spotifySkipPollTimerRef.current = window.setTimeout(() => {
+              spotifySkipPollTimerRef.current = null;
+              void pollOnce(1);
+            }, 450);
+          }
+        } catch {
+          // Ignore transient Spotify API hiccups during skip refresh
+        }
+      };
+      spotifySkipPollTimerRef.current = window.setTimeout(() => {
+        spotifySkipPollTimerRef.current = null;
+        void pollOnce(0);
+      }, 350);
+    },
+    [applySpotifyTrackUpdate, clearSpotifySkipPoll]
+  );
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -112,28 +182,32 @@ export default function App() {
 
   const playTrack = useCallback(
     async (track: TrackItem, listContext?: TrackItem[]) => {
+      const playSeq = ++playRequestSeqRef.current;
+      clearSpotifySkipPoll();
       if (listContext && listContext.length > 0) {
         setQueue(listContext);
       }
+      progressRef.current = 0;
       setCurrentTrack(track);
       setProgressMs(0);
       setDurationMs(track.durationMs || 180000);
+      setIsPlaying(true);
 
       try {
         if (track.source === "spotify") {
           engineRef.current?.stop();
           await backend.spotifyPlay({ uri: track.uri });
-          setIsPlaying(true);
         } else {
           await engineRef.current?.playTrack(track, 0);
-          setIsPlaying(true);
         }
       } catch (err) {
-        setIsPlaying(false);
-        notify(err instanceof Error ? err.message : String(err));
+        if (playSeq === playRequestSeqRef.current) {
+          setIsPlaying(false);
+          notify(err instanceof Error ? err.message : String(err));
+        }
       }
     },
-    [notify]
+    [clearSpotifySkipPoll, notify]
   );
 
   const handleNext = useCallback(async () => {
@@ -141,6 +215,7 @@ export default function App() {
     if (active?.source === "spotify") {
       try {
         await backend.spotifyNext();
+        scheduleSpotifySkipRefresh(active.id);
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err));
       }
@@ -167,13 +242,14 @@ export default function App() {
       }
     }
     await playTrack(q[nextIdx]);
-  }, [notify, playTrack]);
+  }, [notify, playTrack, scheduleSpotifySkipRefresh]);
 
   const handlePrevious = useCallback(async () => {
     const active = currentTrackRef.current;
     if (active?.source === "spotify") {
       try {
         await backend.spotifyPrevious();
+        scheduleSpotifySkipRefresh(active.id);
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err));
       }
@@ -185,11 +261,12 @@ export default function App() {
     const idx = active ? q.findIndex((t) => t.id === active.id) : 0;
     const prevIdx = idx <= 0 ? q.length - 1 : idx - 1;
     await playTrack(q[prevIdx]);
-  }, [notify, playTrack]);
+  }, [notify, playTrack, scheduleSpotifySkipRefresh]);
 
   useEffect(() => {
     const engine = new GlassAudioEngine(
       (prog, dur) => {
+        progressRef.current = prog;
         setProgressMs(prog);
         if (dur > 0) setDurationMs(dur);
       },
@@ -203,9 +280,10 @@ export default function App() {
     );
     engineRef.current = engine;
     return () => {
+      clearSpotifySkipPoll();
       engine.stop();
     };
-  }, [handleNext]);
+  }, [clearSpotifySkipPoll, handleNext]);
 
   // Real-time spectrum animation loop while playing local or Spotify tracks
   useEffect(() => {
@@ -242,18 +320,15 @@ export default function App() {
       setSpotifyPlaylists(playlists);
       setSpotifySavedTracks(saved);
       setDevices(devs);
-      if (pb?.currentTrack) {
-        setCurrentTrack(pb.currentTrack);
-        setIsPlaying(pb.isPlaying);
-        setProgressMs(pb.progressMs);
-        setDurationMs(pb.currentTrack.durationMs);
+      if (pb?.currentTrack && currentTrackRef.current?.source !== "local") {
+        applySpotifyTrackUpdate(pb);
         setVolumePercent(pb.volumePercent);
         setShuffle(pb.shuffleState);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
     }
-  }, [notify]);
+  }, [applySpotifyTrackUpdate, notify]);
 
   useEffect(() => {
     void backend.getSessionStatus().then((s) => {
@@ -287,24 +362,16 @@ export default function App() {
     const timer = window.setInterval(async () => {
       try {
         const pb = await backend.getPlaybackState();
-        if (!pb) return;
-        setIsPlaying(pb.isPlaying);
-        setProgressMs(pb.progressMs);
-        if (pb.currentTrack) {
-          setCurrentTrack(pb.currentTrack);
-          setDurationMs(pb.currentTrack.durationMs);
-        }
+        if (!pb || currentTrackRef.current?.source !== "spotify") return;
+        applySpotifyTrackUpdate(pb);
       } catch {
         // Ignore transient polling hiccups
       }
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [session.connected, currentTrack?.source]);
+  }, [applySpotifyTrackUpdate, session.connected, currentTrack?.source]);
 
   // Keep Discord Rich Presence synced on track, play/pause, seek, and settings changes.
-  const progressRef = useRef(progressMs);
-  progressRef.current = progressMs;
-
   const syncDiscordTrack = useCallback(
     async (
       track: TrackItem,
@@ -315,6 +382,7 @@ export default function App() {
       if (!isTauriRuntime() || !settings.discordEnabled || !settings.discordAppId.trim()) {
         return null;
       }
+      const reqSeq = ++discordRequestSeqRef.current;
       try {
         const st = await backend.updateDiscordPresence({
           enabled: settings.discordEnabled,
@@ -330,7 +398,9 @@ export default function App() {
           buttonLabel: settings.discordButtonLabel,
           buttonUrl: settings.discordButtonUrl,
         });
-        setDiscordStatus(st);
+        if (reqSeq === discordRequestSeqRef.current) {
+          setDiscordStatus(st);
+        }
         return st;
       } catch {
         return null;
@@ -348,6 +418,7 @@ export default function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (!settings.discordEnabled || !settings.discordAppId.trim()) {
+      discordRequestSeqRef.current += 1;
       void backend.clearDiscordPresence();
       setDiscordStatus({
         connected: false,
@@ -360,14 +431,12 @@ export default function App() {
       return;
     }
     if (!currentTrack) {
+      discordRequestSeqRef.current += 1;
       void backend.clearDiscordPresence();
       setDiscordStatus((prev) => ({ ...prev, activeTitle: null }));
       return;
     }
-    const timer = window.setTimeout(() => {
-      void syncDiscordTrack(currentTrack, progressRef.current, isPlaying, durationMs);
-    }, 180);
-    return () => window.clearTimeout(timer);
+    void syncDiscordTrack(currentTrack, progressRef.current, isPlaying, durationMs);
   }, [currentTrack, isPlaying, durationMs, settings.discordEnabled, settings.discordAppId, syncDiscordTrack]);
 
   // Global keyboard shortcuts: Ctrl+K (search) and Space (play/pause)
@@ -445,6 +514,7 @@ export default function App() {
   };
 
   const handleSeek = async (ms: number) => {
+    progressRef.current = ms;
     setProgressMs(ms);
     if (currentTrack?.source === "spotify") {
       try {
