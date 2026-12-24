@@ -1,0 +1,338 @@
+import { FolderOpen, LogOut, RotateCcw, Sliders, Trash2, Volume2 } from "lucide-react";
+import { DEFAULT_GLASS_SETTINGS, GlassSettings, SessionStatus } from "../types";
+import { ShieldIcon } from "./ShieldIcon";
+
+interface SettingsViewProps {
+  settings: GlassSettings;
+  volumePercent: number;
+  localFolder: string | null;
+  localTrackCount: number;
+  session: SessionStatus;
+  onUpdateSettings: (patch: Partial<GlassSettings>) => void;
+  onResetSettings: () => void;
+  onVolumeChange: (pct: number) => void;
+  onPickLocalFolder: () => void;
+  onScanDefaultMusic: () => void;
+  onClearLocalTracks: () => void;
+  onOpenConnect: () => void;
+  onWipeSession: () => void;
+}
+
+const ACCENT_PRESETS = [
+  { label: "Spotify Green", value: "#1ED760" },
+  { label: "Liquid Cyan", value: "#64D2FF" },
+  { label: "Electric Blue", value: "#0A84FF" },
+  { label: "Rose", value: "#FF375F" },
+  { label: "Amber", value: "#FF9F0A" },
+  { label: "Platinum", value: "#E5E7EB" },
+];
+
+export function SettingsView({
+  settings,
+  volumePercent,
+  localFolder,
+  localTrackCount,
+  session,
+  onUpdateSettings,
+  onResetSettings,
+  onVolumeChange,
+  onPickLocalFolder,
+  onScanDefaultMusic,
+  onClearLocalTracks,
+  onOpenConnect,
+  onWipeSession,
+}: SettingsViewProps) {
+  return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div
+            className="glass-surface"
+            style={{
+              width: 48,
+              height: 48,
+              borderRadius: 16,
+              display: "grid",
+              placeItems: "center",
+            }}
+          >
+            <Sliders size={22} color={settings.accentColor} />
+          </div>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 26, fontWeight: 780 }}>Settings</h1>
+            <div style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
+              Customize menu transparency, blur, corners, audio features, and privacy in real time.
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className="glass-pill"
+          style={{ padding: "8px 14px", fontSize: 12.5 }}
+          onClick={onResetSettings}
+        >
+          <RotateCcw size={14} />
+          <span>Reset Defaults</span>
+        </button>
+      </div>
+
+      <div className="settings-grid">
+        <div className="glass-surface settings-card">
+          <h2 className="settings-heading">Glass &amp; Transparency</h2>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span>Window Transparency</span>
+              <span className="setting-val">{settings.windowTransparency}%</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={0}
+              max={85}
+              value={settings.windowTransparency}
+              onChange={(e) => onUpdateSettings({ windowTransparency: Number(e.target.value) })}
+            />
+          </label>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span>Menu Glass Opacity</span>
+              <span className="setting-val">{settings.menuOpacity}%</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={15}
+              max={95}
+              value={settings.menuOpacity}
+              onChange={(e) => onUpdateSettings({ menuOpacity: Number(e.target.value) })}
+            />
+          </label>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span>Glass Blur Intensity</span>
+              <span className="setting-val">{settings.blurPx}px</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={8}
+              max={60}
+              value={settings.blurPx}
+              onChange={(e) => onUpdateSettings({ blurPx: Number(e.target.value) })}
+            />
+          </label>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span>Ambient Mesh Glow</span>
+              <span className="setting-val">{settings.ambientGlow}%</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={0}
+              max={100}
+              value={settings.ambientGlow}
+              onChange={(e) => onUpdateSettings({ ambientGlow: Number(e.target.value) })}
+            />
+          </label>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span>Corner Roundness</span>
+              <span className="setting-val">{settings.cornerRadius}px</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={12}
+              max={34}
+              value={settings.cornerRadius}
+              onChange={(e) => onUpdateSettings({ cornerRadius: Number(e.target.value) })}
+            />
+          </label>
+
+          <div className="setting-row">
+            <div className="setting-meta">
+              <span>Accent Color</span>
+              <span className="setting-val">{settings.accentColor}</span>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {ACCENT_PRESETS.map((preset) => {
+                const active = settings.accentColor.toLowerCase() === preset.value.toLowerCase();
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    aria-label={preset.label}
+                    title={preset.label}
+                    className={`swatch-btn ${active ? "active" : ""}`}
+                    style={{ background: preset.value }}
+                    onClick={() => onUpdateSettings({ accentColor: preset.value })}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="glass-surface settings-card">
+          <h2 className="settings-heading">Playback &amp; Interface</h2>
+
+          <label className="setting-row">
+            <div className="setting-meta">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Volume2 size={14} /> Master Volume
+              </span>
+              <span className="setting-val">{volumePercent}%</span>
+            </div>
+            <input
+              type="range"
+              className="glass-range"
+              min={0}
+              max={100}
+              value={volumePercent}
+              onChange={(e) => onVolumeChange(Number(e.target.value))}
+            />
+          </label>
+
+          <div className="setting-toggle-row">
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Smooth Tab &amp; Button Animations</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Liquid Glass view transitions and spring press feedback
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.animationsEnabled}
+              className={`glass-switch ${settings.animationsEnabled ? "on" : ""}`}
+              onClick={() => onUpdateSettings({ animationsEnabled: !settings.animationsEnabled })}
+            >
+              <span className="glass-switch-thumb" />
+            </button>
+          </div>
+
+          <div className="setting-toggle-row">
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Live Spectrum Visualizer</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Real-time FFT equalizer bars in the Player Dock
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.showSpectrum}
+              className={`glass-switch ${settings.showSpectrum ? "on" : ""}`}
+              onClick={() => onUpdateSettings({ showSpectrum: !settings.showSpectrum })}
+            >
+              <span className="glass-switch-thumb" />
+            </button>
+          </div>
+
+          <div className="setting-toggle-row">
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Auto-Advance Queue</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Play the next queued track automatically when finished
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoAdvance}
+              className={`glass-switch ${settings.autoAdvance ? "on" : ""}`}
+              onClick={() => onUpdateSettings({ autoAdvance: !settings.autoAdvance })}
+            >
+              <span className="glass-switch-thumb" />
+            </button>
+          </div>
+
+          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: "auto" }}>
+            Defaults: {DEFAULT_GLASS_SETTINGS.windowTransparency}% transparency · {DEFAULT_GLASS_SETTINGS.menuOpacity}% menu · {DEFAULT_GLASS_SETTINGS.blurPx}px blur · {DEFAULT_GLASS_SETTINGS.cornerRadius}px radius
+          </div>
+        </div>
+
+        <div className="glass-surface settings-card">
+          <h2 className="settings-heading">Local Audio Library</h2>
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {localFolder
+              ? `Active folder: ${localFolder} (${localTrackCount} tracks loaded in memory)`
+              : "No local folder scanned yet. Choose a folder with MP3, FLAC, WAV, M4A, OGG, or Opus files."}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button
+              type="button"
+              className="glass-pill"
+              style={{ padding: "8px 14px", fontSize: 12.5 }}
+              onClick={onPickLocalFolder}
+            >
+              <FolderOpen size={14} />
+              <span>Choose Folder</span>
+            </button>
+            <button
+              type="button"
+              className="glass-pill"
+              style={{ padding: "8px 14px", fontSize: 12.5 }}
+              onClick={onScanDefaultMusic}
+            >
+              <span>Scan Music Folder</span>
+            </button>
+            {localTrackCount > 0 && (
+              <button
+                type="button"
+                className="glass-pill"
+                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                onClick={onClearLocalTracks}
+              >
+                <Trash2 size={14} />
+                <span>Clear Local Tracks</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="glass-surface settings-card">
+          <h2 className="settings-heading" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ShieldIcon size={17} color={settings.accentColor} />
+            <span>Privacy &amp; Spotify RAM Session</span>
+          </h2>
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {session.connected
+              ? `Connected in RAM as ${session.user?.displayName ?? "Spotify User"} (${session.clientIdHint ?? ""}). Nothing is written to disk.`
+              : "All settings and login sessions stay strictly in memory—zero telemetry and zero credentials written to disk."}
+          </div>
+          <div style={{ display: "flex", gap: 10 }}>
+            {session.connected ? (
+              <button
+                type="button"
+                className="glass-pill"
+                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                onClick={onWipeSession}
+              >
+                <LogOut size={14} />
+                <span>Wipe RAM Session</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="glass-pill"
+                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                onClick={onOpenConnect}
+              >
+                <ShieldIcon size={14} color={settings.accentColor} />
+                <span>Connect Spotify API</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
