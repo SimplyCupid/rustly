@@ -1,6 +1,11 @@
 # Rustly
 
-A desktop music player built with **Rust**, **Tauri v2**, **React**, and **TypeScript**, featuring a Liquid Glass interface. Not affiliated with or endorsed by Spotify AB.
+A lightweight desktop audio player engineered in **Rust**, **Tauri v2**, **React**, and **TypeScript**, wrapped in a customizable Liquid Glass shell with strictly RAM-only session state. Not affiliated with or endorsed by Spotify AB.
+
+## Download (No Build Required)
+
+- **Latest Windows x64 Release:** Download **[rustly.exe](https://github.com/SimplyCupid/rustly/releases/latest/download/rustly.exe)** directly from [Releases](https://github.com/SimplyCupid/rustly/releases).
+- **Repository ZIP:** `rustly.exe` is also bundled at the root of this repository (`Code` -> `Download ZIP`) so you can extract and launch immediately with zero build tools.
 
 ## Screenshots
 
