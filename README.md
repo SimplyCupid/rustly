@@ -9,19 +9,23 @@ A lightweight desktop audio player engineered in **Rust**, **Tauri v2**, **React
 
 ## Screenshots
 
-| Listen Now | Local Audio |
+| Listen Now | Search |
 | --- | --- |
-| ![Listen Now](screenshots/01-listen-now.png) | ![Local Audio](screenshots/03-local-audio.png) |
+| ![Listen Now](screenshots/01-listen-now.png) | ![Search](screenshots/02-search.png) |
 
-| Settings | Connect Spotify API |
+| Liked & Library | Local Audio |
 | --- | --- |
-| ![Settings](screenshots/04-settings.png) | ![Connect Spotify API](screenshots/05-connect-spotify.png) |
+| ![Liked & Library](screenshots/03-liked-library.png) | ![Local Audio](screenshots/04-local-audio.png) |
+
+| Settings |
+| --- |
+| ![Settings](screenshots/05-settings.png) |
 
 ## Features
 
 - **Local Audio Library:** Upload individual tracks with custom titles, artist names, and cover art, or scan a local music folder (MP3, FLAC, WAV, M4A, OGG, Opus, AAC) streamed directly over an in-process localhost HTTP range server.
 - **Spotify Web API (RAM-Only):** Connect using your own Spotify Developer Client ID via OAuth 2.0 PKCE (`http://127.0.0.1:43821/callback`). All tokens and profile state stay strictly in Rust memory (`0` bytes saved to disk).
-- **Live Glass Customization:** Adjust Window Transparency (`0%`–`85%`), Menu Glass Opacity, Glass Blur Intensity, Ambient Mesh Glow, Corner Roundness (`21px` default), Accent Color, and live FFT Spectrum Visualizer in the **Settings** tab.
+- **Live Glass Customization & Local Config:** Starts opaque (`0%` Window Transparency default) with live adjustments for transparency (`0%`–`85%`), Menu Glass Opacity, Glass Blur Intensity, Ambient Mesh Glow, Corner Roundness (`21px` default), Accent Color, volume, live FFT Spectrum Visualizer, and Discord Rich Presence settings in the **Settings** tab—saved locally in `config/settings.json` while Spotify OAuth tokens and playlists remain strictly in RAM.
 
 ## Prerequisites
 
