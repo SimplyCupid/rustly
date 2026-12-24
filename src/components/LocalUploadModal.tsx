@@ -8,6 +8,7 @@ export interface SongUploadDraft {
   initialTitle: string;
   initialArtist: string;
   initialImageUrl: string | null;
+  initialDiscordImageUrl?: string | null;
 }
 
 interface LocalUploadModalProps {
@@ -19,6 +20,7 @@ interface LocalUploadModalProps {
     artist: string;
     imagePath: string | null;
     imageDataUrl: string | null;
+    discordImageUrl: string | null;
   }) => Promise<void>;
 }
 
@@ -32,6 +34,7 @@ export function LocalUploadModal({
   const [artist, setArtist] = useState(draft.initialArtist);
   const [imagePath, setImagePath] = useState<string | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(draft.initialImageUrl);
+  const [discordImageUrl, setDiscordImageUrl] = useState(draft.initialDiscordImageUrl ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -54,6 +57,14 @@ export function LocalUploadModal({
       setErr("Enter a song title.");
       return;
     }
+    const trimmedDiscordUrl = discordImageUrl.trim();
+    if (
+      trimmedDiscordUrl &&
+      (!trimmedDiscordUrl.startsWith("https://") || trimmedDiscordUrl.length > 256)
+    ) {
+      setErr("Discord Cover URL must be a public https:// URL (max 256 characters).");
+      return;
+    }
     setErr(null);
     setBusy(true);
     try {
@@ -62,6 +73,7 @@ export function LocalUploadModal({
         artist: artist.trim() || "Local Artist",
         imagePath,
         imageDataUrl: imagePreview,
+        discordImageUrl: trimmedDiscordUrl || null,
       });
     } catch (error) {
       setErr(error instanceof Error ? error.message : String(error));
@@ -85,7 +97,10 @@ export function LocalUploadModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 14, overflowY: "auto" }}
+        >
           <div style={{ display: "grid", gridTemplateColumns: "112px 1fr", gap: 16, alignItems: "center" }}>
             <div
               onClick={() => void handleChooseImage()}
@@ -172,6 +187,19 @@ export function LocalUploadModal({
               placeholder="Artist name"
               value={artist}
               onChange={(e) => setArtist(e.target.value)}
+            />
+          </label>
+
+          <label className="setting-row">
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+              Discord Cover URL (optional https://...)
+            </span>
+            <input
+              type="url"
+              className="glass-input"
+              placeholder="Auto-looked up by song & artist if empty"
+              value={discordImageUrl}
+              onChange={(e) => setDiscordImageUrl(e.target.value)}
             />
           </label>
 

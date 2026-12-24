@@ -405,6 +405,25 @@ export function SettingsView({
             </label>
           </div>
 
+          <div className="setting-toggle-row">
+            <div>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Auto-Fetch Song Artwork for Discord</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Automatically look up public HTTPS album covers for local tracks when no custom Discord URL is set
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Auto-Fetch Song Artwork for Discord"
+              aria-checked={settings.discordLookupArtwork}
+              className={`glass-switch ${settings.discordLookupArtwork ? "on" : ""}`}
+              onClick={() => onUpdateSettings({ discordLookupArtwork: !settings.discordLookupArtwork })}
+            >
+              <span className="glass-switch-thumb" />
+            </button>
+          </div>
+
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
             <button
               type="button"
@@ -425,7 +444,7 @@ export function SettingsView({
               <span>Test Discord Presence</span>
             </button>
             <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              Spotify cover art appears automatically; local tracks show the Rustly logo. Note: Discord displays custom buttons only to other users viewing your profile.
+              Spotify and local tracks automatically show album covers on Discord (falling back to the Rustly logo if unavailable). Note: Discord displays custom buttons only to other users viewing your profile.
             </span>
           </div>
         </div>
