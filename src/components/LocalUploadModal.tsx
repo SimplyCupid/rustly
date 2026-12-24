@@ -21,6 +21,7 @@ interface LocalUploadModalProps {
     imagePath: string | null;
     imageDataUrl: string | null;
     discordImageUrl: string | null;
+    clearImage: boolean;
   }) => Promise<void>;
 }
 
@@ -74,6 +75,11 @@ export function LocalUploadModal({
         imagePath,
         imageDataUrl: imagePreview,
         discordImageUrl: trimmedDiscordUrl || null,
+        clearImage:
+          draft.mode === "edit" &&
+          Boolean(draft.initialImageUrl) &&
+          imagePreview === null &&
+          imagePath === null,
       });
     } catch (error) {
       setErr(error instanceof Error ? error.message : String(error));

@@ -7,11 +7,13 @@ interface SettingsViewProps {
   settings: GlassSettings;
   volumePercent: number;
   localFolder: string | null;
+  uploadsFolder?: string | null;
   localTrackCount: number;
   session: SessionStatus;
   discordStatus: DiscordRpcStatus;
   configPath?: string | null;
   onOpenConfigFolder?: () => void;
+  onOpenUploadsFolder?: () => void;
   onUpdateSettings: (patch: Partial<GlassSettings>) => void;
   onResetSettings: () => void;
   onVolumeChange: (pct: number) => void;
@@ -36,11 +38,13 @@ export function SettingsView({
   settings,
   volumePercent,
   localFolder,
+  uploadsFolder,
   localTrackCount,
   session,
   discordStatus,
   configPath,
   onOpenConfigFolder,
+  onOpenUploadsFolder,
   onUpdateSettings,
   onResetSettings,
   onVolumeChange,
@@ -272,10 +276,28 @@ export function SettingsView({
           <h2 className="settings-heading">Local Audio Library</h2>
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
             {localFolder
-              ? `Active folder: ${localFolder} (${localTrackCount} tracks loaded in memory)`
-              : "No local folder scanned yet. Choose a folder with MP3, FLAC, WAV, M4A, OGG, or Opus files."}
+              ? `Active scanned folder: ${localFolder} (${localTrackCount} tracks loaded)`
+              : localTrackCount > 0
+                ? `${localTrackCount} uploaded track${localTrackCount === 1 ? "" : "s"} saved in your portable music folder and auto-loaded on startup.`
+                : "Uploaded songs are saved inside your portable music folder and automatically loaded every time Rustly starts. You can also scan any folder with MP3, FLAC, WAV, M4A, OGG, or Opus files."}
           </div>
+          {uploadsFolder && (
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
+              Uploads folder: {uploadsFolder}
+            </div>
+          )}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {onOpenUploadsFolder && (
+              <button
+                type="button"
+                className="glass-pill"
+                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                onClick={onOpenUploadsFolder}
+              >
+                <FolderOpen size={14} />
+                <span>Open Uploads Folder</span>
+              </button>
+            )}
             <button
               type="button"
               className="glass-pill"
