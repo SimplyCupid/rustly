@@ -378,9 +378,9 @@ export function SettingsView({
 
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
             {discordStatus.connected
-              ? `Connected to Discord (${discordStatus.pipeName ?? "discord-ipc"})${discordStatus.activeTitle ? ` — showing "${discordStatus.activeTitle}"` : ""}.`
+              ? `Connected to Discord (${discordStatus.pipeName ?? "discord-ipc"})${discordStatus.activeTitle ? ` — showing "${discordStatus.activeTitle}"` : " — hidden while idle (only shows while music is playing)"}.`
               : discordStatus.lastError ??
-                "Paste your Discord Application ID below to broadcast your current song, cover art, timer, and Download button on Discord."}
+                "Paste your Discord Application ID below to broadcast your current song, cover art, timer, and Download button on Discord while music is playing."}
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
@@ -464,7 +464,7 @@ export function SettingsView({
               <span>Test Discord Presence</span>
             </button>
             <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              Spotify and local tracks automatically show album covers on Discord (falling back to the Rustly logo if unavailable). Note: Discord displays custom buttons only to other users viewing your profile.
+              Rich Presence only appears while music is playing and clears automatically when paused, stopped, or closed. Spotify and local tracks automatically show album covers on Discord (falling back to the Rustly logo if unavailable). Note: Discord displays custom buttons only to other users viewing your profile.
             </span>
           </div>
         </div>
