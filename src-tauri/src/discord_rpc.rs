@@ -12,6 +12,12 @@ pub const DEFAULT_FALLBACK_IMAGE_URL: &str =
     "https://raw.githubusercontent.com/SimplyCupid/rustly/main/src/assets/rustly-logo.png";
 pub const DEFAULT_BUTTON_LABEL: &str = "Download Rustly";
 pub const DEFAULT_BUTTON_URL: &str = "https://github.com/SimplyCupid/rustly";
+const CLEAR_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+fn is_valid_app_id(app_id: &str) -> bool {
+    let trimmed = app_id.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit())
+}
 
 fn default_true() -> bool {
     true
@@ -82,9 +88,7 @@ impl DiscordRpcManager {
         mut req: DiscordPresencePayload,
     ) -> DiscordRpcStatus {
         let seq = self.next_seq();
-        let app_id_trimmed = req.app_id.trim();
-        let has_valid_app_id =
-            !app_id_trimmed.is_empty() && app_id_trimmed.chars().all(|c| c.is_ascii_digit());
+        let has_valid_app_id = is_valid_app_id(&req.app_id);
         let clean_title = req
             .title
             .as_deref()
@@ -92,7 +96,7 @@ impl DiscordRpcManager {
             .filter(|t| !t.is_empty())
             .map(str::to_string);
 
-        if req.enabled && has_valid_app_id {
+        if req.enabled && req.is_playing && has_valid_app_id {
             if let Some(title) = clean_title {
                 let has_https = req
                     .image_url
@@ -211,8 +215,13 @@ impl DiscordRpcManager {
             return DiscordRpcStatus::default();
         }
 
+        let app_id = req.app_id.trim().to_string();
         if !req.enabled {
-            self.clear_blocking_for_seq(expected_seq);
+            if is_valid_app_id(&app_id) {
+                let _ = self.clear_and_disconnect_for_seq(Some(&app_id), expected_seq);
+            } else {
+                self.clear_blocking_for_seq(expected_seq);
+            }
             return DiscordRpcStatus {
                 connected: false,
                 pipe_name: None,
@@ -221,7 +230,6 @@ impl DiscordRpcManager {
             };
         }
 
-        let app_id = req.app_id.trim().to_string();
         if app_id.is_empty() {
             self.clear_blocking_for_seq(expected_seq);
             return DiscordRpcStatus {
@@ -236,6 +244,7 @@ impl DiscordRpcManager {
         }
 
         if !app_id.chars().all(|c| c.is_ascii_digit()) {
+            self.clear_blocking_for_seq(expected_seq);
             return DiscordRpcStatus {
                 connected: false,
                 pipe_name: None,
@@ -252,8 +261,8 @@ impl DiscordRpcManager {
             .map(str::trim)
             .is_some_and(|t| !t.is_empty());
 
-        if !has_track {
-            return self.send_clear_with_app_id(&app_id, expected_seq);
+        if !req.is_playing || !has_track {
+            return self.send_clear_with_app_id(&app_id, expected_seq, false);
         }
 
         if self.is_stale_seq(expected_seq) {
@@ -406,6 +415,60 @@ impl DiscordRpcManager {
         self.clear_blocking_for_seq(Some(seq));
     }
 
+    pub fn probe_and_clear_with_app_id(&self, app_id: &str) -> DiscordRpcStatus {
+        let seq = self.next_seq();
+        self.send_clear_with_app_id(app_id.trim(), Some(seq), false)
+    }
+
+    pub fn clear_with_app_id_opt(&self, app_id: Option<&str>) -> DiscordRpcStatus {
+        let seq = self.next_seq();
+        let target_app_id = self.resolve_clear_target_app_id(app_id);
+        self.send_clear_with_app_id(&target_app_id, Some(seq), false)
+    }
+
+    pub fn clear_and_disconnect_with_app_id(&self, app_id: Option<&str>) -> DiscordRpcStatus {
+        let seq = self.next_seq();
+        let target_app_id = self.resolve_clear_target_app_id(app_id);
+        self.send_clear_with_app_id(&target_app_id, Some(seq), true)
+    }
+
+    pub fn test_discord_connection(&self, app_id: &str) -> DiscordRpcStatus {
+        self.probe_and_clear_with_app_id(app_id)
+    }
+
+    pub fn spawn_startup_clear(&self, app_id: String, disconnect_after: bool) {
+        let seq = self.next_seq();
+        let trimmed = app_id.trim().to_string();
+        if !is_valid_app_id(&trimmed) {
+            return;
+        }
+        let manager = self.clone();
+        std::thread::spawn(move || {
+            let _ = manager.send_clear_with_app_id(&trimmed, Some(seq), disconnect_after);
+        });
+    }
+
+    fn resolve_clear_target_app_id(&self, app_id: Option<&str>) -> String {
+        if let Some(id) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_string();
+        }
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.app_id.clone())
+            .filter(|id| is_valid_app_id(id))
+            .unwrap_or_else(|| crate::config::DEFAULT_DISCORD_APP_ID.to_string())
+    }
+
+    fn clear_and_disconnect_for_seq(
+        &self,
+        app_id: Option<&str>,
+        expected_seq: Option<u64>,
+    ) -> DiscordRpcStatus {
+        let target_app_id = self.resolve_clear_target_app_id(app_id);
+        self.send_clear_with_app_id(&target_app_id, expected_seq, true)
+    }
+
     fn clear_blocking_for_seq(&self, expected_seq: Option<u64>) {
         if self.is_stale_seq(expected_seq) {
             return;
@@ -414,10 +477,7 @@ impl DiscordRpcManager {
             if self.is_stale_seq(expected_seq) {
                 return;
             }
-            if guard.stream.is_some() {
-                let _ = send_set_activity(&mut guard, None);
-            }
-            disconnect(&mut guard);
+            clear_and_disconnect(&mut guard);
         }
     }
 
@@ -425,6 +485,7 @@ impl DiscordRpcManager {
         &self,
         app_id: &str,
         expected_seq: Option<u64>,
+        disconnect_after: bool,
     ) -> DiscordRpcStatus {
         if self.is_stale_seq(expected_seq) {
             return DiscordRpcStatus::default();
@@ -445,35 +506,76 @@ impl DiscordRpcManager {
             return DiscordRpcStatus::default();
         }
 
-        if let Err(err) = ensure_connected(&mut guard, app_id) {
+        let clean_app_id = app_id.trim();
+        if clean_app_id.is_empty() {
+            clear_and_disconnect(&mut guard);
             return DiscordRpcStatus {
                 connected: false,
                 pipe_name: None,
-                last_error: Some(err),
+                last_error: Some(
+                    "Enter a Discord Application ID in Settings to broadcast to Discord."
+                        .to_string(),
+                ),
                 active_title: None,
             };
         }
 
-        match send_set_activity(&mut guard, None) {
-            Ok(_) => {
-                guard.last_track_key = None;
-                DiscordRpcStatus {
-                    connected: true,
-                    pipe_name: guard.pipe_name.clone(),
-                    last_error: None,
-                    active_title: None,
-                }
-            }
-            Err(err) => {
-                disconnect(&mut guard);
-                DiscordRpcStatus {
+        if !clean_app_id.chars().all(|c| c.is_ascii_digit()) {
+            clear_and_disconnect(&mut guard);
+            return DiscordRpcStatus {
+                connected: false,
+                pipe_name: None,
+                last_error: Some(
+                    "Discord Application ID must contain digits only.".to_string(),
+                ),
+                active_title: None,
+            };
+        }
+
+        for attempt in 0..2 {
+            if let Err(err) = ensure_connected(&mut guard, clean_app_id) {
+                return DiscordRpcStatus {
                     connected: false,
                     pipe_name: None,
                     last_error: Some(err),
                     active_title: None,
+                };
+            }
+            if self.is_stale_seq(expected_seq) {
+                return DiscordRpcStatus::default();
+            }
+
+            let pipe_name = guard.pipe_name.clone();
+            match send_set_activity(&mut guard, None) {
+                Ok(_) => {
+                    guard.last_track_key = None;
+                    if disconnect_after {
+                        std::thread::sleep(CLEAR_SETTLE_DELAY);
+                        disconnect(&mut guard);
+                    }
+                    return DiscordRpcStatus {
+                        connected: true,
+                        pipe_name,
+                        last_error: None,
+                        active_title: None,
+                    };
+                }
+                Err(err) => {
+                    // Reconnect once if Discord restarted and dropped the pipe, then clear.
+                    disconnect(&mut guard);
+                    if attempt == 1 {
+                        return DiscordRpcStatus {
+                            connected: false,
+                            pipe_name: None,
+                            last_error: Some(err),
+                            active_title: None,
+                        };
+                    }
                 }
             }
         }
+
+        DiscordRpcStatus::default()
     }
 }
 
@@ -509,7 +611,7 @@ pub fn build_activity_json(
     activity_type: u8,
     now_secs: u64,
 ) -> Option<Value> {
-    if !req.enabled {
+    if !req.enabled || !req.is_playing {
         return None;
     }
 
@@ -561,7 +663,7 @@ pub fn build_activity_json(
             "large_image": large_image,
             "large_text": large_text,
             "small_image": DEFAULT_FALLBACK_IMAGE_URL,
-            "small_text": if req.is_playing { "Playing in Rustly" } else { "Paused in Rustly" }
+            "small_text": "Playing in Rustly"
         },
         "buttons": [
             {
@@ -694,6 +796,13 @@ fn disconnect(conn: &mut RpcConnection) {
     conn.last_track_key = None;
 }
 
+fn clear_and_disconnect(conn: &mut RpcConnection) {
+    if conn.stream.is_some() && send_set_activity(conn, None).is_ok() {
+        std::thread::sleep(CLEAR_SETTLE_DELAY);
+    }
+    disconnect(conn);
+}
+
 enum HandshakeError {
     Rejected(String),
     Io(String),
@@ -704,7 +813,7 @@ fn ensure_connected(conn: &mut RpcConnection, app_id: &str) -> Result<(), String
         if conn.app_id.as_deref() == Some(app_id) {
             return Ok(());
         }
-        let _ = send_set_activity(conn, None);
+        clear_and_disconnect(conn);
     }
     disconnect(conn);
 
@@ -988,26 +1097,85 @@ mod tests {
     fn uses_rustly_fallback_art_for_local_data_uri_and_clamps_long_button_label() {
         let mut req = sample_payload();
         req.image_url = Some("data:image/png;base64,iVBORw0KGgo=".to_string());
-        req.is_playing = false;
+        req.is_playing = true;
+        req.duration_ms = 0;
         req.button_label = Some("Download Rustly Desktop Player By SimplyCupid".to_string());
 
         let activity = build_activity_json(&req, 2, 1_700_000_100).unwrap();
         assert_eq!(activity["assets"]["large_image"], DEFAULT_FALLBACK_IMAGE_URL);
-        assert_eq!(activity["assets"]["small_text"], "Paused in Rustly");
+        assert_eq!(activity["assets"]["small_text"], "Playing in Rustly");
         assert!(activity.get("timestamps").is_none());
         let label = activity["buttons"][0]["label"].as_str().unwrap();
         assert_eq!(label.chars().count(), 32);
+
+        req.image_url = Some("https://cdn.example.com/album-cover.jpg".to_string());
+        req.duration_ms = 180_000;
+        req.progress_ms = 30_000;
+        let https_activity = build_activity_json(&req, 2, 1_700_000_100).unwrap();
+        assert_eq!(
+            https_activity["assets"]["large_image"],
+            "https://cdn.example.com/album-cover.jpg"
+        );
+        assert_eq!(https_activity["timestamps"]["start"], 1_700_000_070);
+        assert_eq!(https_activity["timestamps"]["end"], 1_700_000_250);
     }
 
     #[test]
-    fn clears_activity_when_disabled_or_missing_track() {
+    fn clears_activity_when_disabled_paused_or_missing_track() {
         let mut req = sample_payload();
         req.enabled = false;
         assert!(build_activity_json(&req, 2, 1_700_000_100).is_none());
 
         req.enabled = true;
+        req.is_playing = false;
+        assert!(build_activity_json(&req, 2, 1_700_000_100).is_none());
+
+        req.is_playing = true;
         req.title = Some("   ".to_string());
         assert!(build_activity_json(&req, 2, 1_700_000_100).is_none());
+    }
+
+    #[tokio::test]
+    async fn paused_payload_skips_itunes_lookup_returns_none_and_clears_last_track_key() {
+        let manager = DiscordRpcManager::new();
+        let http = reqwest::Client::new();
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.last_track_key =
+                Some("123456789012345678\x1fmidnight city\x1fm83\x1falbum\x1fhttps://example.com/a.jpg".to_string());
+            guard.app_id = Some("123456789012345678".to_string());
+            guard.pipe_name = Some("mock-pipe".to_string());
+        }
+
+        let mut paused = sample_payload();
+        paused.is_playing = false;
+        paused.image_url = None;
+        paused.lookup_public_artwork = true;
+        assert!(build_activity_json(&paused, 2, 1_700_000_100).is_none());
+
+        let status = manager.update_presence_with_http(&http, paused).await;
+        assert!(!status.connected);
+        assert!(status.active_title.is_none());
+        assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+        assert!(manager.inner.lock().unwrap().app_id.is_none());
+        assert!(manager.inner.lock().unwrap().pipe_name.is_none());
+        assert!(manager.artwork_cache.lock().unwrap().is_empty());
+
+        let invalid_test = manager.test_discord_connection("not-digits");
+        assert!(!invalid_test.connected);
+        assert!(invalid_test.active_title.is_none());
+        assert_eq!(
+            invalid_test.last_error.as_deref(),
+            Some("Discord Application ID must contain digits only.")
+        );
+
+        let empty_test = manager.test_discord_connection("   ");
+        assert!(!empty_test.connected);
+        assert!(empty_test.active_title.is_none());
+        assert_eq!(
+            empty_test.last_error.as_deref(),
+            Some("Enter a Discord Application ID in Settings to broadcast to Discord.")
+        );
     }
 
     #[test]
@@ -1186,10 +1354,11 @@ mod tests {
                 "SET_ACTIVITY type {activity_type} error: {body}"
             );
             assert_eq!(body["data"]["type"], activity_type);
+            std::thread::sleep(Duration::from_millis(300));
         }
 
-        // Test paused/local fallback payload (mirrors SettingsView "Test Discord Presence" when idle).
-        let paused_fallback_payload = DiscordPresencePayload {
+        // Verify paused payload never constructs Discord Rich Presence.
+        let paused_payload = DiscordPresencePayload {
             enabled: true,
             app_id: app_id.to_string(),
             title: Some("Rustly Desktop Player".to_string()),
@@ -1203,21 +1372,29 @@ mod tests {
             button_label: Some("Download Rustly".to_string()),
             button_url: Some("https://github.com/SimplyCupid/rustly".to_string()),
         };
-        let paused_activity = build_activity_json(&paused_fallback_payload, 2, now_secs).unwrap();
-        let paused_packet = serde_json::to_vec(&json!({
+        assert!(build_activity_json(&paused_payload, 2, now_secs).is_none());
+
+        // Test playing local fallback payload on raw IPC, then clear with settle delay.
+        let playing_fallback_payload = DiscordPresencePayload {
+            is_playing: true,
+            ..paused_payload
+        };
+        let fallback_activity = build_activity_json(&playing_fallback_payload, 2, now_secs).unwrap();
+        let fallback_packet = serde_json::to_vec(&json!({
             "cmd": "SET_ACTIVITY",
-            "args": { "pid": std::process::id(), "activity": paused_activity },
+            "args": { "pid": std::process::id(), "activity": fallback_activity },
             "nonce": Uuid::new_v4().to_string(),
         }))
         .unwrap();
-        stream.write_all(&encode_frame(1, &paused_packet)).unwrap();
+        stream.write_all(&encode_frame(1, &fallback_packet)).unwrap();
         stream.flush().unwrap();
-        let (paused_op, paused_body) = read_ipc_response(&mut stream).unwrap();
-        println!("RAW_SET_ACTIVITY_PAUSED_FALLBACK_RESP: op={paused_op} body={paused_body}");
+        let (fb_op, fb_body) = read_ipc_response(&mut stream).unwrap();
+        println!("RAW_SET_ACTIVITY_FALLBACK_RESP: op={fb_op} body={fb_body}");
         assert!(
-            extract_discord_error(paused_op, &paused_body).is_none(),
-            "Paused fallback SET_ACTIVITY error: {paused_body}"
+            extract_discord_error(fb_op, &fb_body).is_none(),
+            "Fallback SET_ACTIVITY error: {fb_body}"
         );
+        std::thread::sleep(Duration::from_millis(300));
 
         let clear_packet = serde_json::to_vec(&json!({
             "cmd": "SET_ACTIVITY",
@@ -1230,15 +1407,24 @@ mod tests {
         let (clr_op, clr_body) = read_ipc_response(&mut stream).unwrap();
         println!("RAW_CLEAR_RESP: op={clr_op} body={clr_body}");
         assert!(extract_discord_error(clr_op, &clr_body).is_none(), "Clear error: {clr_body}");
+        std::thread::sleep(Duration::from_millis(250));
         drop(stream);
 
-        // 2. High-level DiscordRpcManager probe.
+        // 2. High-level DiscordRpcManager probe: test_discord_connection first, then reuse pipe for play & clear.
         let manager = DiscordRpcManager::new();
+        let conn_status = manager.test_discord_connection(app_id);
+        println!("MANAGER_TEST_CONNECTION_STATUS: {:?}", conn_status);
+        assert!(conn_status.connected, "Expected test_discord_connection connected=true");
+        assert!(conn_status.active_title.is_none());
+        assert!(conn_status.last_error.is_none());
+
         let status = manager.update_presence(payload);
         println!("MANAGER_SET_ACTIVITY_STATUS: {:?}", status);
         assert!(status.connected, "Expected connected=true, got {:?}", status);
         assert!(status.last_error.is_none(), "Expected no error, got {:?}", status.last_error);
+        std::thread::sleep(Duration::from_millis(300));
         manager.clear_blocking();
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     #[tokio::test]
@@ -1288,7 +1474,9 @@ mod tests {
         println!("LIVE_CACHE_LOCAL_ARTIST_URL: {:?}", cached);
         assert!(cached.as_deref().is_some_and(|u| u.starts_with("https://") && u.contains("600x600bb")));
 
+        tokio::time::sleep(Duration::from_millis(350)).await;
         manager.clear_blocking();
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     #[test]
@@ -1477,7 +1665,7 @@ mod tests {
             .expect("Expected last_track_key for Vision");
         assert!(key_a.contains("vision"));
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
 
         // Switch directly from playing "Vision" to playing "Goodbye" without pausing.
         let goodbye_payload = DiscordPresencePayload {
@@ -1523,8 +1711,10 @@ mod tests {
             Some(key_b.as_str())
         );
 
+        tokio::time::sleep(Duration::from_millis(350)).await;
         manager.clear_blocking();
         assert!(manager.inner.lock().unwrap().last_track_key.is_none());
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
         // Also probe the raw discord-ipc-0 pipe to verify explicit clear + re-set echoes Goodbye cleanly.
         let path = ipc_pipe_path(0);
@@ -1551,17 +1741,22 @@ mod tests {
         .unwrap();
         let resp_a = send_set_activity_on_stream(&mut stream, Some(raw_a)).unwrap();
         assert_eq!(resp_a["data"]["details"], "Vision");
+        std::thread::sleep(Duration::from_millis(300));
 
         let resp_clr = send_set_activity_on_stream(&mut stream, None).unwrap();
         assert!(resp_clr["data"].is_null());
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(150));
 
         let raw_b = build_activity_json(&goodbye_payload, 2, now_secs).unwrap();
         let resp_b = send_set_activity_on_stream(&mut stream, Some(raw_b)).unwrap();
         println!("LIVE_RAW_SWITCH_GOODBYE_RESP: {resp_b}");
         assert_eq!(resp_b["data"]["details"], "Goodbye");
         assert_eq!(resp_b["data"]["type"], 2);
+        std::thread::sleep(Duration::from_millis(350));
 
-        let _ = send_set_activity_on_stream(&mut stream, None);
+        let final_clr = send_set_activity_on_stream(&mut stream, None).unwrap();
+        assert!(final_clr["data"].is_null());
+        std::thread::sleep(Duration::from_millis(300));
+        drop(stream);
     }
 }

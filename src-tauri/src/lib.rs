@@ -253,9 +253,30 @@ async fn update_discord_presence(
 }
 
 #[tauri::command]
-async fn clear_discord_presence(state: State<'_, AppState>) -> Result<(), AppError> {
+async fn clear_discord_presence(
+    state: State<'_, AppState>,
+    app_id: Option<String>,
+    disconnect: Option<bool>,
+) -> Result<DiscordRpcStatus, AppError> {
     let discord = state.discord.clone();
-    tokio::task::spawn_blocking(move || discord.clear_blocking())
+    tokio::task::spawn_blocking(move || {
+        if disconnect.unwrap_or(false) {
+            discord.clear_and_disconnect_with_app_id(app_id.as_deref())
+        } else {
+            discord.clear_with_app_id_opt(app_id.as_deref())
+        }
+    })
+    .await
+    .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
+}
+
+#[tauri::command]
+async fn test_discord_connection(
+    state: State<'_, AppState>,
+    app_id: String,
+) -> Result<DiscordRpcStatus, AppError> {
+    let discord = state.discord.clone();
+    tokio::task::spawn_blocking(move || discord.test_discord_connection(&app_id))
         .await
         .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
 }
@@ -311,7 +332,18 @@ pub fn run() {
                 .expect("Local media streaming server failed to bind");
             let discord = DiscordRpcManager::new();
             let config_dir = resolve_config_dir(app.handle());
-            let _ = load_config_from_dir(&config_dir);
+            let initial_config = load_config_from_dir(&config_dir);
+            let startup_discord_enabled = initial_config
+                .as_ref()
+                .map(|r| r.config.discord_enabled)
+                .unwrap_or(true);
+            let startup_app_id = initial_config
+                .as_ref()
+                .ok()
+                .map(|r| r.config.discord_app_id.trim().to_string())
+                .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or_else(|| crate::config::DEFAULT_DISCORD_APP_ID.to_string());
+            discord.spawn_startup_clear(startup_app_id, !startup_discord_enabled);
 
             app.manage(AppState {
                 http,
@@ -344,10 +376,22 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
-                let discord = window.state::<AppState>().discord.clone();
+                let state = window.state::<AppState>();
+                let discord = state.discord.clone();
+                let fallback_app_id = state
+                    .config_lock
+                    .lock()
+                    .ok()
+                    .and_then(|_| load_config_from_dir(&state.config_dir).ok())
+                    .map(|r| r.config.discord_app_id)
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| crate::config::DEFAULT_DISCORD_APP_ID.to_string());
+                let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    discord.clear_blocking();
+                    let _ = discord.clear_and_disconnect_with_app_id(Some(&fallback_app_id));
+                    let _ = tx.send(());
                 });
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(750));
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -378,6 +422,7 @@ pub fn run() {
             get_default_music_dir,
             update_discord_presence,
             clear_discord_presence,
+            test_discord_connection,
             load_user_config,
             save_user_config,
             open_config_folder,
