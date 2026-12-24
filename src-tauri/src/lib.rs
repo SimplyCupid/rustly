@@ -1,8 +1,12 @@
 pub mod auth;
+pub mod config;
 pub mod discord_rpc;
 pub mod local_audio;
 pub mod models;
 pub mod spotify;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -12,6 +16,9 @@ use uuid::Uuid;
 use crate::auth::{
     build_authorize_url, generate_pkce_pair, listen_for_callback, InMemoryAuth,
     DEFAULT_REDIRECT_PORT,
+};
+use crate::config::{
+    load_config_from_dir, resolve_config_dir, save_config_to_dir, LoadConfigResponse, UserConfig,
 };
 use crate::discord_rpc::{DiscordPresencePayload, DiscordRpcManager, DiscordRpcStatus};
 use crate::local_audio::{read_image_data_url, LocalMediaServer};
@@ -27,6 +34,8 @@ pub struct AppState {
     pub spotify: SpotifyClient,
     pub local_media: LocalMediaServer,
     pub discord: DiscordRpcManager,
+    pub config_dir: PathBuf,
+    pub config_lock: Mutex<()>,
 }
 
 #[tauri::command]
@@ -251,6 +260,41 @@ async fn clear_discord_presence(state: State<'_, AppState>) -> Result<(), AppErr
         .map_err(|e| AppError::Message(format!("Discord RPC worker failed: {e}")))
 }
 
+#[tauri::command]
+fn load_user_config(state: State<'_, AppState>) -> Result<LoadConfigResponse, AppError> {
+    let _guard = state
+        .config_lock
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".to_string()))?;
+    load_config_from_dir(&state.config_dir)
+}
+
+#[tauri::command]
+fn save_user_config(
+    state: State<'_, AppState>,
+    config: UserConfig,
+) -> Result<LoadConfigResponse, AppError> {
+    let _guard = state
+        .config_lock
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".to_string()))?;
+    save_config_to_dir(&state.config_dir, config)
+}
+
+#[tauri::command]
+fn open_config_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    {
+        let _guard = state
+            .config_lock
+            .lock()
+            .map_err(|_| AppError::Message("Config lock poisoned".to_string()))?;
+        let _ = load_config_from_dir(&state.config_dir)?;
+    }
+    app.opener()
+        .open_path(state.config_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| AppError::Message(format!("Failed to open config folder: {e}")))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -266,6 +310,8 @@ pub fn run() {
             let local_media = tauri::async_runtime::block_on(LocalMediaServer::start())
                 .expect("Local media streaming server failed to bind");
             let discord = DiscordRpcManager::new();
+            let config_dir = resolve_config_dir(app.handle());
+            let _ = load_config_from_dir(&config_dir);
 
             app.manage(AppState {
                 http,
@@ -273,6 +319,8 @@ pub fn run() {
                 spotify,
                 local_media,
                 discord,
+                config_dir,
+                config_lock: Mutex::new(()),
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -330,6 +378,9 @@ pub fn run() {
             get_default_music_dir,
             update_discord_presence,
             clear_discord_presence,
+            load_user_config,
+            save_user_config,
+            open_config_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rustly");
